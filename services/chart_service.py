@@ -1029,9 +1029,11 @@ class ChartService:
 
             self._style_axis(ax_price, right_axis=False)
 
-            # Tag bot di pojok kanan atas panel harga.
-            ax_price.text(0.995, 0.99, '@Ochobot', transform=ax_price.transAxes,
-                          fontsize=13, color=THEME['watermark'], ha='right',
+            # Tag bot di pojok kanan atas panel harga. Agak naik dari tepi
+            # panel supaya tidak menabrak candle di baris paling atas.
+            ax_price.text(0.995, 1.005, '@SignalOchobot',
+                          transform=ax_price.transAxes,
+                          fontsize=15, color=THEME['watermark'], ha='right',
                           va='top', zorder=1)
 
             if vp:
