@@ -30,7 +30,9 @@ def build_reply(notif_key):
         callback_query = FakeQuery()
 
     notif_mod.get_user = lambda uid: {notif_key: False}
-    notif_mod.save_user = lambda uid: None
+    # save_user di command_handlers.py return bool - mock harus sama,
+    # jangan balik None.
+    notif_mod.save_user = lambda uid: True
     notif_mod._schedule_answer = lambda q: None
 
     asyncio.run(notif_mod.notifikasi_cb(FakeUpdate(), None))
