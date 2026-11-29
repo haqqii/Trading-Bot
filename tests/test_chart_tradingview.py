@@ -174,6 +174,15 @@ class TestHeaderFormat:
         assert 'RSI 14 SMA 14' in src
         assert 'MACD 12 26 close 9' in src
 
+    def test_ma99_merah_ada(self):
+        """MA99 merah - pasangan MA20 oranye untuk tren jangka panjang."""
+        import services.chart_service as cs
+        assert cs.MA_LONG_PERIOD == 99
+        assert cs.THEME['ma_long'] == '#EF5350'
+        src = open(cs.__file__, encoding='utf-8').read()
+        assert 'MA_LONG_PERIOD' in src
+        assert "THEME['ma_long']" in src
+
     def test_watermark_ada(self):
         import services.chart_service as cs
         src = open(cs.__file__, encoding='utf-8').read()

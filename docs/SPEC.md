@@ -718,6 +718,11 @@ Detail yang ditiru:
   (`25, 06:00, 12:00, 18:00, 26, ...`).
 - **Grid** TradingView: garis horizontal tipis, garis vertikal
   putus-putus.
+- **Dua moving average**: MA20 oranye (tren jangka pendek) dan **MA99
+  merah** (tren jangka panjang). MA99 butuh 99 bar riwayat, jadi di
+  chart pendek (mis. 5 hari 1h = 120 bar) garisnya hanya muncul di
+  ~20 bar terakhir - sama seperti di TradingView. Di periode panjang
+  (1 bulan / 3 bulan) garisnya penuh.
 
 Karena chart ini dibaca di layar HP, ukurannya **1080x900 px** (bukan
 800x720) dan garis indikatornya tebal (RSI 1.8, MACD 1.6, BB 1.3) -

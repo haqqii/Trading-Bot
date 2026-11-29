@@ -54,6 +54,7 @@ THEME = {
     'bb': '#2962FF',
     'bb_fill': '#2962FF',
     'ma': '#FF9800',
+    'ma_long': '#EF5350',
     'rsi': '#7C4DFF',
     'rsi_fill': '#E4DAFF',
     'macd': '#2962FF',
@@ -79,6 +80,10 @@ THEME = {
 # kasar, banyak level kosong dan profilnya terlihat bolong.
 VP_BINS = 48
 VP_VALUE_AREA = 0.70
+
+# Period MA panjang (merah). MA20 (oranye) buat tren jangka pendek,
+# MA99 (merah) buat tren jangka panjang.
+MA_LONG_PERIOD = 99
 
 # Lebar kolom untuk gambar (px). Telegram compressing foto dan zooming di
 # layar HP, jadi gambar harus besar dan teksnya besar - chart 800px
@@ -409,7 +414,7 @@ class ChartService:
 
     @classmethod
     def _draw_header(cls, ax, ticker: str, df: pd.DataFrame, bb, rsi, macd,
-                     vp, crypto: bool, interval: str):
+                     vp, crypto: bool, interval: str, ma_long=None):
         """Header 4 baris: simbol, OHLC, Bollinger Band, volume profile."""
         ax.axis('off')
         tr = ax.transAxes
@@ -478,6 +483,17 @@ class ChartService:
                 (' ', _fmt_volume(vp['down_vol']), THEME['ma']),
                 (' ', _fmt_volume(vp['total']), THEME['text']),
             ], 0.16)
+
+        # Baris MA panjang - cuma muncul kalau bar-nya cukup untuk
+        # menghitungnya.
+        if ma_long is not None and ma_long.notna().any():
+            nilai_ma = float(ma_long.iloc[-1])
+            cls._header_row(ax, [
+                (f'MA {MA_LONG_PERIOD} ', _fmt_price(nilai_ma, crypto,
+                                                      _price_decimals(
+                                                          nilai_ma, crypto)),
+                 THEME['ma_long']),
+            ], 0.0)
 
         return {'rsi': rsi, 'macd': macd, 'dec': dec}
 
@@ -844,6 +860,11 @@ class ChartService:
             rsi = calculate_rsi(close, period=14)
             macd = calculate_macd(close, fast=12, slow=26, signal=9)
             ma = close.rolling(20).mean()
+            # MA panjang (99) - pasangan klasik dengan MA20: oranye untuk
+            # jangka pendek, merah untuk tren jangka panjang. Kalau bar-nya
+            # kurang dari periodenya, garisnya hanya muncul di bagian
+            # kanan (sama seperti di TradingView).
+            ma_long = close.rolling(MA_LONG_PERIOD).mean()
             vp = _volume_profile(df) if 'vp' in indicators else None
 
             n = len(df)
@@ -856,7 +877,7 @@ class ChartService:
                 # Panel RSI dan MACD diberi tinggi lebih besar - di HP
                 # panelnya cuma-seller kalau terlalu pipit, jadi garis
                 # dan nilainya tidak kebaca.
-                height_ratios=[1.35, 3.3, 2.1, 2.3],
+                height_ratios=[1.60, 3.3, 2.1, 2.3],
                 left=FIG_LEFT, right=FIG_RIGHT, top=0.985, bottom=0.065,
                 hspace=0.10)
 
@@ -891,6 +912,9 @@ class ChartService:
 
             if 'ma' in indicators:
                 ax_price.plot(x, ma, color=THEME['ma'], linewidth=1.7)
+                if ma_long.notna().any():
+                    ax_price.plot(x, ma_long, color=THEME['ma_long'],
+                                  linewidth=1.5)
 
             # Garis POC + area value, digambar di panel harga
             if vp:
@@ -966,7 +990,7 @@ class ChartService:
             ax_rsi.set_xlim(-0.5, n - 0.5)
 
             self._draw_header(ax_head, ticker, df, bb, rsi, macd, vp,
-                              crypto, interval)
+                              crypto, interval, ma_long=ma_long)
 
             # Sumber data (chart ini bukan dari TradingView)
             fig.text(0.988, 0.008, 'Yahoo Finance', fontsize=7,
