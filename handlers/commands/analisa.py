@@ -148,6 +148,9 @@ async def analisa_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
         async def crypto_analysis(full_ticker: str, display_ticker: str,
                                   resolved: dict | None = None) -> str | None:
+            # update.message bisa None untuk update non-message. Asumsi
+            # di luar fungsi ini tidak berlaku di dalam fungsi bersarang.
+            assert update.message is not None
             """Analisis crypto dan susun pesannya.
 
             Args:
@@ -334,7 +337,10 @@ async def analisa_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 signal=s,
                 sentiment=sentiment,
                 is_crypto=True,
-                usd_idr_rate=crypto_service.get_usd_idr_rate(),
+                # Fetch di thread - HTTP blocking (timeout 10s).
+                # Kalau inline, event loop bot membeku sampai 10 detik.
+                usd_idr_rate=await asyncio.to_thread(
+                    crypto_service.get_usd_idr_rate),
                 timeframe=effective_tf
             )
 

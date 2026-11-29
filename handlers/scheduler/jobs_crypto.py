@@ -11,7 +11,8 @@ import logging
 import math
 import time
 
-from services.crypto_service import crypto_service, is_stablecoin
+from services.crypto_service import (crypto_service, is_stablecoin,
+                                    scale_atr_to_interval)
 from services.signal_service import calc_tPSL, safe_num, signal_service, FEATURES
 from services import crypto_yahoo_missing
 from services import exit_manager
@@ -33,6 +34,8 @@ from handlers.scheduler._common import (
     _get_user_db,
     _get_last_buy_signals,
     _remove_signal,
+    find_active_position,
+    make_signal_key,
     _schedule_followup_scan,
     compute_reliability,
     compute_trend,
@@ -204,6 +207,11 @@ async def fetch_crypto_prices(tickers, interval: str, period: str) -> dict:
             crypto_service.get_crypto_data_coingecko_bulk, failed)
         for ticker, payload in cg_data.items():
             if _has_valid_rsi(payload):
+                # ATR payload CoinGecko adalah ATR per jam (sparkline-nya
+                # per jam). Skalakan ke timeframe scan ini sebelum dipakai
+                # buat hitung TP/SL - kalau tidak, SL untuk TF 4 jam jadi
+                # ~2x terlalu rapat.
+                payload = scale_atr_to_interval(payload, interval)
                 data_map[ticker] = payload
                 store_crypto_scan_data(ticker, interval, period, payload)
 
@@ -399,7 +407,11 @@ async def check_crypto_signals(app):
             # jalan - filter sinyal aktif in-memory masih melindungi user
             # dari notifikasi dobel.
             try:
-                db_rows = db.get_all_signals()
+                # Baca tabel di thread: SELECT * dari tabel `signals`
+                # makin besar (tiap sinyal punya barisnya sendiri), dan
+                # event parsing extra_data-nya ikut lama. Query-nya
+                # diblokir event loop kalau dijalankan langsung.
+                db_rows = await asyncio.to_thread(db.get_all_signals)
             except Exception as e:
                 logger.warning(f"[CRYPTO] Gagal ambil baris sinyal dari DB: {e}")
                 db_rows = {}
@@ -432,8 +444,7 @@ async def check_crypto_signals(app):
                         if find_user_signal(signals, uid, ticker, tf_key,
                                             sig_direction, any_direction=True):
                             continue
-                        if signal_in_cooldown(now, db_rows,
-                                              f"CRYPTO_{ticker}_{uid}",
+                        if signal_in_cooldown(now, db_rows, ticker, uid,
                                               tf_key, sig_direction, d['price'],
                                               any_direction=True):
                             continue
@@ -567,7 +578,8 @@ async def check_crypto_signals(app):
                                 analysis_data=analysis_data,
                                 change_pct=d.get('change', 0),
                                 profit_loss=1.0,
-                                usd_idr_rate=crypto_service.get_usd_idr_rate()
+                                usd_idr_rate=await asyncio.to_thread(
+                                    crypto_service.get_usd_idr_rate)
                             )
                             await app.bot.send_message(
                                 chat_id=int(uid), text=msg, parse_mode='Markdown',
@@ -575,7 +587,24 @@ async def check_crypto_signals(app):
                             )
                             logger.info(f"[CRYPTO] Sent {notif_type} [{tf_key}] for {ticker} to user {uid}")
 
-                            key = f"CRYPTO_{ticker}_{uid}"
+                            # Posisi lama untuk aset yang sama (mis. user
+                            # ganti timeframe) ditutup lebih dulu: dicatat
+                            # di riwayat, tidak dipantau lagi. Dulu
+                            # posisinya langsung ditimpa sehingga progres
+                            # TP/SL-nya hilang tanpa jejak.
+                            old = find_active_position(signals, uid, ticker)
+                            if old is not None:
+                                old_key, old_sig = old
+                                db.save_signal_outcome(
+                                    old_key, 'superseded',
+                                    closed_price=d['price'])
+                                _remove_signal(old_key)
+                                logger.info(
+                                    f"[CRYPTO] Posisi lama {ticker} "
+                                    f"(tf={old_sig.get('timeframe')}) "
+                                    f"digantikan oleh sinyal tf={tf_key}")
+
+                            key = make_signal_key('CRYPTO', ticker, uid, tf_key)
                             signal_type = s['signal']
                             signals[key] = {
                                 'name': name,
@@ -590,6 +619,11 @@ async def check_crypto_signals(app):
                                 'sell_score': s.get('sell_score', 0),
                                 'quality': s.get('quality', 'WEAK'),
                                 'signal_type': signal_type,
+                                # Alasan disimpan di state in-memory juga:
+                                # auto-save menulisi ulang baris yang sama
+                                # tiap 5 menit, jadi alasan yang tidak
+                                # ikut disimpan akan hilang.
+                                'reason': s.get('reason', ''),
                                 'is_reversal': s.get('is_reversal', False),
                                 'atr': s.get('atr', 0),
                                 'user_id': uid,
@@ -912,7 +946,7 @@ def _price_matches_reference(price, reference) -> bool:
         return False
     if price <= 0 or reference <= 0:
         return False
-    return abs(price / reference - 1) <= _TP_SL_PRICE_TOLERANCE
+    return bool(abs(price / reference - 1) <= _TP_SL_PRICE_TOLERANCE)
 
 
 def _price_is_same_asset(price, reference) -> bool:
@@ -934,7 +968,7 @@ def _price_is_same_asset(price, reference) -> bool:
     if price <= 0 or reference <= 0:
         return False
     ratio = price / reference
-    return (1 / _SAME_ASSET_MAX_RATIO) <= ratio <= _SAME_ASSET_MAX_RATIO
+    return bool((1 / _SAME_ASSET_MAX_RATIO) <= ratio <= _SAME_ASSET_MAX_RATIO)
 
 
 async def check_crypto_tp_sl(app):
@@ -1017,7 +1051,8 @@ async def check_crypto_tp_sl(app):
                         locked = signal_data.get('sl_lock') or sl
                         sl_effective = exit_manager.update_sl(
                             locked, entry, direction, tp_hit,
-                            current_price, atr, tp1=tp1)
+                            current_price, atr, tp1=tp1,
+                            trailing=FEATURES['exit_trailing'])
                         # SL yang digeser disimpan ke DB saat itu juga.
                         # Kalau hanya di memori, restart sebelum auto-save
                         # (tiap 5 menit) kehilangan lock ini - SL dihitung
@@ -1091,7 +1126,8 @@ async def check_crypto_tp_sl(app):
                         # - TP2 juga kena          : SL trailing -> exit profit
                         # - belum ada TP kena     : SL asli -> cut loss
                         if FEATURES['exit_mgmt']:
-                            exit_kind = exit_manager.exit_outcome(tp_hit)
+                            exit_kind = exit_manager.exit_outcome(
+                                tp_hit, trailing=FEATURES['exit_trailing'])
                         else:
                             exit_kind = 'sl'
                         # Harga exit = harga yang benar-benar terlihat saat
@@ -1120,7 +1156,8 @@ async def check_crypto_tp_sl(app):
                             analysis_data=tp_analysis,
                             change_pct=profit_pct,
                             profit_loss=profit_pct,
-                            usd_idr_rate=crypto_service.get_usd_idr_rate(),
+                            usd_idr_rate=await asyncio.to_thread(
+                                crypto_service.get_usd_idr_rate),
                             exit_note=notes.get(exit_kind, '')
                         )
                         await app.bot.send_message(chat_id=int(uid), text=msg, parse_mode='Markdown')
@@ -1158,7 +1195,8 @@ async def check_crypto_tp_sl(app):
                             analysis_data=tp_analysis,
                             change_pct=profit_pct,
                             profit_loss=profit_pct,
-                            usd_idr_rate=crypto_service.get_usd_idr_rate(),
+                            usd_idr_rate=await asyncio.to_thread(
+                                crypto_service.get_usd_idr_rate),
                             exit_note=('SL dipindah ke harga entry (breakeven) - '
                                        'risiko balik ke modal.') if FEATURES['exit_mgmt'] else ''
                         )
@@ -1184,9 +1222,16 @@ async def check_crypto_tp_sl(app):
                             analysis_data=tp_analysis,
                             change_pct=profit_pct,
                             profit_loss=profit_pct,
-                            usd_idr_rate=crypto_service.get_usd_idr_rate(),
-                            exit_note=('SL sekarang trailing (minimal di level TP1) - '
-                                       'profit TP1 terkunci.') if FEATURES['exit_mgmt'] else ''
+                            usd_idr_rate=await asyncio.to_thread(
+                                crypto_service.get_usd_idr_rate),
+                            exit_note=(
+                                ('SL sekarang trailing (minimal di level TP1) - '
+                                 'profit TP1 terkunci.')
+                                if FEATURES['exit_trailing'] else
+                                ('SL tetap di harga entry (profit TP1 terkunci) - '
+                                 'trailing stop dimatikan.')
+                            ) if FEATURES['exit_mgmt'] else '',
+                            trailing=FEATURES['exit_trailing']
                         )
                         await app.bot.send_message(chat_id=int(uid), text=msg, parse_mode='Markdown')
                         tp_hit['tp2'] = True
@@ -1210,7 +1255,8 @@ async def check_crypto_tp_sl(app):
                             analysis_data=tp_analysis,
                             change_pct=profit_pct,
                             profit_loss=profit_pct,
-                            usd_idr_rate=crypto_service.get_usd_idr_rate()
+                            usd_idr_rate=await asyncio.to_thread(
+                                    crypto_service.get_usd_idr_rate)
                         )
                         await app.bot.send_message(chat_id=int(uid), text=msg, parse_mode='Markdown')
                         tp_hit['tp3'] = True
@@ -1238,6 +1284,11 @@ async def check_crypto_favorit_alerts(app):
     """Check crypto favorit alerts and send notifications when target price is reached."""
     try:
         for uid, u in _get_user_db().items():
+            # Toggle "Alert Favorit" di menu /notifikasi. Dulu tidak pernah
+            # dicek di sini, jadi user yang mematikan toggle-nya tetap
+            # dikirimi alert.
+            if not u.get('notif_alert_favorit', False):
+                continue
             crypto_favorit = u.get('crypto_favorit', {})
             if not crypto_favorit:
                 continue
@@ -1263,7 +1314,10 @@ async def check_crypto_favorit_alerts(app):
 
                     current_price = d['price']
                     name = crypto_service.crypto_pairs.get(ticker, ticker)
-                    usd_idr = crypto_service.get_usd_idr_rate()
+                    # Fetch di thread - HTTP blocking (timeout 10s);
+                    # kalau inline, event loop bot membeku 10 detik.
+                    usd_idr = await asyncio.to_thread(
+                        crypto_service.get_usd_idr_rate)
 
                     # Check if price reached target (for crypto, check if ABOVE target for SELL or BELOW for BUY)
                     # Default: alert when price >= target (good for take profit)

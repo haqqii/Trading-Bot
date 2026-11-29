@@ -35,6 +35,8 @@ from handlers.scheduler._common import (
     _get_user_db,
     _get_last_buy_signals,
     _remove_signal,
+    find_active_position,
+    make_signal_key,
     _schedule_followup_scan,
     compute_reliability,
     compute_trend,
@@ -107,6 +109,11 @@ async def check_favorit_alerts(app):
             return
 
         for uid, u in _get_user_db().items():
+            # Toggle "Alert Favorit" di menu /notifikasi. Dulu tidak pernah
+            # dicek di sini, jadi user yang mematikan toggle-nya tetap
+            # dikirimi alert.
+            if not u.get('notif_alert_favorit', False):
+                continue
             favorit = u.get('favorit', {})
             if not favorit:
                 continue
@@ -116,7 +123,13 @@ async def check_favorit_alerts(app):
                     continue
 
                 try:
-                    result = stock_service.get_stock_data_combined(ticker + ".JK", '5m', '5d')
+                    # Fetch di thread - get_stock_data_combined() blocking
+                    # (request Yahoo + limiter). Loop ini jalan per user per
+                    # favorit, jadi kalau dibiarkan blocking, event loop
+                    # bot tertahan selama seluruh durasi job.
+                    result = await asyncio.to_thread(
+                        stock_service.get_stock_data_combined,
+                        ticker + ".JK", '5m', '5d')
                     d = _unwrap_stock_result(result)
                     if not d:
                         continue
@@ -241,7 +254,13 @@ async def check_stock_signals(app):
         async def scan_ticker(ticker, interval, period, tf_keys):
             """Fetch data once and generate signals for all TF keys needing this interval."""
             try:
-                d, _ = get_stock_data_with_fallback(ticker + ".JK", interval, period)
+                # Fetch di thread: get_stock_data_with_fallback() blocking
+                # (request Yahoo + nunggu slot limiter). Kalau dipanggil
+                # langsung di sini, event loop bot tertahan selama fetch -
+                # command Telegram dan notifikasi TP/SL crypto ikut
+                # terlambat. Jalur crypto sudah begini sejak dulu.
+                d, _ = await asyncio.to_thread(
+                    get_stock_data_with_fallback, ticker + ".JK", interval, period)
                 if not d or d.get('candles', 0) < 5:
                     return
 
@@ -279,6 +298,17 @@ async def check_stock_signals(app):
         async def scan_with_semaphore(ticker, interval, period, tf_keys):
             try:
                 async with semaphore:
+                    # Timeout ini baru benar-benar berlaku sekarang:
+                    # sebelumnya scan_ticker() tidak punya satu pun await,
+                    # jadi wait_for() tidak pernah bisa memutus
+                    # timeout-nya dan fetch yang macet memblokir scan
+                    # selamanya. Sekarang fetch-nya di thread, jadi ada
+                    # titik await yang bisa dipotong timeout.
+                    #
+                    # Catatan: kalau timeout, thread-nya tetap jalan di
+                    # belakang sampai request selesai (thread tidak bisa
+                    # dibunuh). Hasilnya dibuang, tapi data-nya tetap
+                    # masuk cache stock_service untuk scan berikutnya.
                     await asyncio.wait_for(
                         scan_ticker(ticker, interval, period, tf_keys),
                         timeout=30.0
@@ -345,7 +375,11 @@ async def check_stock_signals(app):
             # DB-nya bermasalah, scan tetap jalan - filter sinyal aktif
             # in-memory masih melindungi user dari notifikasi dobel.
             try:
-                db_rows = db.get_all_signals()
+                # Baca tabel di thread: SELECT * dari tabel `signals`
+                # makin besar (tiap sinyal punya barisnya sendiri), dan
+                # event parsing extra_data-nya ikut lama. Query-nya
+                # diblokir event loop kalau dijalankan langsung.
+                db_rows = await asyncio.to_thread(db.get_all_signals)
             except Exception as e:
                 logger.warning(f"[STOCK] Gagal ambil baris sinyal dari DB: {e}")
                 db_rows = {}
@@ -366,8 +400,7 @@ async def check_stock_signals(app):
                         if find_user_signal(signals, uid, ticker, tf_key,
                                             sig_direction, any_direction=True):
                             continue
-                        if signal_in_cooldown(now, db_rows,
-                                              f"STOCK_{ticker}_{uid}",
+                        if signal_in_cooldown(now, db_rows, ticker, uid,
                                               tf_key, sig_direction, d['price'],
                                               any_direction=True):
                             continue
@@ -498,8 +531,23 @@ async def check_stock_signals(app):
                             )
                             logger.info(f"[STOCK] Sent {direction} [{tf_key}] for {ticker} to user {uid}")
 
+                            # Posisi lama untuk saham yang sama (mis. user
+                            # ganti timeframe) ditutup lebih dulu: dicatat
+                            # di riwayat, tidak dipantau lagi.
+                            old = find_active_position(signals, uid, ticker)
+                            if old is not None:
+                                old_key, old_sig = old
+                                db.save_signal_outcome(
+                                    old_key, 'superseded',
+                                    closed_price=d['price'])
+                                _remove_signal(old_key)
+                                logger.info(
+                                    f"[STOCK] Posisi lama {ticker} "
+                                    f"(tf={old_sig.get('timeframe')}) "
+                                    f"digantikan oleh sinyal tf={tf_key}")
+
                             # Store signal for TP/SL tracking
-                            key = f"STOCK_{ticker}_{uid}"
+                            key = make_signal_key('STOCK', ticker, uid, tf_key)
                             signal_type = s['signal']
 
                             # Saham long-only: yang disimpan selalu posisi
@@ -519,6 +567,11 @@ async def check_stock_signals(app):
                                 'sell_score': s.get('sell_score', 0),
                                 'quality': s.get('quality', 'WEAK'),
                                 'signal_type': signal_type,
+                                # Alasan disimpan di state in-memory juga:
+                                # auto-save menulisi ulang baris yang sama
+                                # tiap 5 menit, jadi alasan yang tidak
+                                # ikut disimpan akan hilang.
+                                'reason': s.get('reason', ''),
                                 'is_reversal': s.get('is_reversal', False),
                                 'atr': s.get('atr', 0),
                                 'user_id': uid,
@@ -597,7 +650,11 @@ async def check_stock_tp_sl(app):
                     # Get user's TF from their settings for per-user TP/SL calculation
                     user_tf = u.get('timeframe', '5')
                     interval, period = TF_TO_INTERVAL.get(user_tf, ('5m', '5d'))
-                    result = stock_service.get_stock_data_combined(ticker + ".JK", interval, period)
+                    # Fetch di thread (blocking) - jangan dipanggil langsung
+                    # di handler async, event loop bot jadi tertahan.
+                    result = await asyncio.to_thread(
+                        stock_service.get_stock_data_combined,
+                        ticker + ".JK", interval, period)
                     d = _unwrap_stock_result(result)
                     if not d:
                         continue
@@ -650,7 +707,8 @@ async def check_stock_tp_sl(app):
                         locked = signal_data.get('sl_lock') or sl
                         sl_effective = exit_manager.update_sl(
                             locked, entry, direction, tp_hit,
-                            current_price, atr, tp1=tp1)
+                            current_price, atr, tp1=tp1,
+                            trailing=FEATURES['exit_trailing'])
                         # SL yang digeser disimpan ke DB saat itu juga.
                         # Kalau hanya di memori, restart sebelum auto-save
                         # (tiap 5 menit) kehilangan lock ini - SL dihitung
@@ -709,7 +767,8 @@ async def check_stock_tp_sl(app):
                         # - TP2 juga kena          : SL trailing -> exit profit
                         # - belum ada TP kena     : SL asli -> cut loss
                         if FEATURES['exit_mgmt']:
-                            exit_kind = exit_manager.exit_outcome(tp_hit)
+                            exit_kind = exit_manager.exit_outcome(
+                                tp_hit, trailing=FEATURES['exit_trailing'])
                         else:
                             exit_kind = 'sl'
                         # Harga exit = harga yang benar-benar terlihat saat
@@ -800,8 +859,14 @@ async def check_stock_tp_sl(app):
                             analysis_data=tp_analysis,
                             change_pct=profit_pct,
                             profit_loss=profit_pct,
-                            exit_note=('SL sekarang trailing (minimal di level TP1) - '
-                                       'profit TP1 terkunci.') if FEATURES['exit_mgmt'] else '',
+                            exit_note=(
+                                ('SL sekarang trailing (minimal di level TP1) - '
+                                 'profit TP1 terkunci.')
+                                if FEATURES['exit_trailing'] else
+                                ('SL tetap di harga entry (profit TP1 terkunci) - '
+                                 'trailing stop dimatikan.')
+                            ) if FEATURES['exit_mgmt'] else '',
+                            trailing=FEATURES['exit_trailing'],
                             direction='SHORT' if is_short else 'LONG'
                         )
                         await app.bot.send_message(chat_id=int(uid), text=msg, parse_mode='Markdown')
@@ -866,7 +931,11 @@ async def check_alerts(app):
 
             for ticker, a in list(alerts.items()):
                 try:
-                    result = stock_service.get_stock_data_combined(ticker + ".JK", '5m', '5d')
+                    # Job ini jalan TIAP MENIT - kalau fetch-nya blocking
+                    # di event loop, bot mati selama radiasi tiap menit.
+                    result = await asyncio.to_thread(
+                        stock_service.get_stock_data_combined,
+                        ticker + ".JK", '5m', '5d')
                     d = _unwrap_stock_result(result)
                     if not d:
                         continue

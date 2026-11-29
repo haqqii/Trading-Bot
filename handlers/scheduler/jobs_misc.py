@@ -66,10 +66,29 @@ async def cleanup_caches(app):
         _market_cache.cleanup()
         _usd_cache.cleanup()
         cleanup_old_signals()  # Cleanup old signals (max 7 days)
+        # Riwayat sinyal di DB disimpan 90 hari. Tiap sinyal punya
+        # barisnya sendiri, jadi tanpa pruning tabelnya tumbuh terus.
+        pruned = db.prune_signal_history(keep_days=90)
+        if pruned:
+            logger.debug(f"Pruned {pruned} baris riwayat sinyal")
         db.checkpoint()       # Truncate WAL file to keep disk usage small
         logger.debug("Caches, signals, and WAL checkpoint done")
     except Exception as e:
         logger.error(f"Cleanup error: {e}", exc_info=True)
+
+
+async def write_heartbeat(app):
+    """Tulis heartbeat - tanda event loop masih hidup.
+
+    Job ini jalan tiap menit di event loop yang sama dengan job lain.
+    Kalau event loop macet, heartbeat ikut berhenti - itu justru yang
+    dipakai health check untuk tahu botnya diam.
+    """
+    try:
+        from utils.heartbeat import write_heartbeat as _write
+        _write()
+    except Exception as e:
+        logger.debug(f"Heartbeat write failed: {e}")
 
 
 async def snapshot_db(app):
@@ -153,6 +172,13 @@ def register_jobs(app):
 
     # Cache cleanup every 5 minutes
     app.job_queue.run_repeating(cleanup_caches, interval=300, first=60,
+                                job_kwargs=_job_kwargs())
+
+    # Heartbeat setiap menit - tanda event loop masih hidup. Health check
+    # membacanya: kalau basi, berarti bot macet (ada panggilan blocking
+    # di handler) atau prosesnya mati. Tanpa ini, `getMe` ke Telegram tetap
+    # sukses walau bot-nya diam total.
+    app.job_queue.run_repeating(write_heartbeat, interval=60, first=10,
                                 job_kwargs=_job_kwargs())
 
     # Snapshot database. Job ini dicek tiap 30 menit, tapi snapshotnya

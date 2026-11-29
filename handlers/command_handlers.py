@@ -312,6 +312,22 @@ def save_user(uid_str: str) -> bool:
     return True
 
 
+def _signal_score(signal: dict) -> float | None:
+    """Skor sinyal dari dict in-memory.
+
+    Dict sinyal tidak punya key 'score' - skornya ada di 'buy_score'
+    (posisi LONG) atau 'sell_score' (posisi SHORT). Kalau auto-save
+    meneruskan val.get('score') saja, nilainya None dan kolom 'score'
+    dikosongkan tiap 5 menit - riwayat sinyal jadi tidak berguna.
+    """
+    score = signal.get('score')
+    if score is not None:
+        return float(score)
+    if str(signal.get('direction') or '').upper() == 'SHORT':
+        return signal.get('sell_score')
+    return signal.get('buy_score')
+
+
 def save_user_data():
     """Save user data and signals to SQLite (atomic, crash-safe).
 
@@ -352,7 +368,7 @@ def save_user_data():
                           or val.get('target_price')
                           or val.get('tp1') or val.get('tp2')),
             stop_loss=val.get('sl') or val.get('stop_loss'),
-            score=val.get('score'),
+            score=_signal_score(val),
             quality=val.get('quality'),
             reason=val.get('reason'),
             # Nama aset ikut ditulis: kalau tidak, auto-save (yang berjalan
