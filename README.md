@@ -35,8 +35,13 @@ Bot Saham 2/
 │   ├── ochobot.db          # SQLite database (auto-created at runtime)
 │   └── ochobot_backup_*.db # Migration backup files
 ├── scripts/
-│   └── migrate_bot.py      # Bot migration utility (backup, broadcast, verify)
-├── tests/                  # Unit tests (434 tests, all passing)
+│   ├── migrate_bot.py      # Bot migration utility (backup, broadcast, verify)
+│   ├── backtest.py         # Backtest walk-forward + mode A/B
+│   ├── ukur_gerbang_tren.py # Ukur aturan gerbang tren harian (SPEC 3.1.2)
+│   ├── ukur_aturan_keluar.py # Ukur aturan keluar di beberapa jendela
+│   ├── pulihkan_riwayat_sinyal.py # Pulihkan riwayat sinyal dari snapshot
+│   └── health_check.py     # Health check bot (heartbeat, konflik, DB)
+├── tests/                  # Unit tests (1135 tests, all passing)
 │   ├── test_db.py          # SQLite database tests (41)
 │   ├── test_indicators.py  # Technical indicators (33)
 │   ├── test_patterns.py    # Pattern detection (35)
@@ -48,7 +53,18 @@ Bot Saham 2/
 │   ├── test_scheduler.py   # Scheduler utilities (22)
 │   ├── test_stock_service.py # Stock data service (26)
 │   ├── test_crypto_service.py # Crypto service (33)
-│   └── test_chart_service.py # Chart service (18)
+│   ├── test_chart_service.py # Chart service (29)
+│   ├── test_signal_history.py # Riwayat sinyal (18)
+│   ├── test_volume_profile.py # Volume profile (11)
+│   ├── test_event_loop.py # Event loop (4)
+│   ├── test_health_and_exit.py # Exit code & health check (15)
+│   ├── test_ci_config.py # Konfigurasi CI & deploy (17)
+│   ├── test_tls_verification.py # Verifikasi TLS (4)
+│   ├── test_harness_fidelity.py # Harness sesuai bot (6)
+│   ├── test_ci_deploy_script.py # Test script deploy (5)
+│   ├── test_docs_commands.py # Dokumentasi vs command (5)
+│   ├── test_data_guard_and_toggle.py # Penjaga data & toggle (10)
+│   └── test_ukur_jendela.py # Pengukuran multi-jendela (6)
 ├── pytest.ini              # Pytest configuration
 ├── requirements.txt        # Runtime dependencies
 ├── requirements-test.txt    # Test dependencies
@@ -105,7 +121,9 @@ Bot Saham 2/
 - **Fibonacci Retracement** - Support/resistance levels (23.6%, 38.2%, 50%, 61.8%)
 - **Pattern Detection** - Channel, Triangle, Wedge patterns with confidence scores
 - **Weighted Scoring** - Combination of all indicators with weights
-- **Interactive Charts** - TradingView-style candlestick charts (via `/chart`)
+- **Interactive Charts** - TradingView-style advanced chart (via `/chart`):
+  candlestick + Bollinger Band + MA, **volume profile** di kanan, panel RSI & MACD,
+  header berisi nilai OHLC dan indikator
 
 ### Notifications
 - **Stock Notifications** - TP/SL hit (09:00-15:00 WIB)
@@ -179,7 +197,7 @@ The bot will:
 
 ## 🧪 Testing
 
-The project has a comprehensive test suite with **434 tests** covering all major modules.
+The project has a comprehensive test suite with **1135 tests** covering all major modules.
 
 ```bash
 # Run all tests
@@ -209,8 +227,8 @@ python -m pytest tests/ --cov=utils --cov=services --cov=handlers --cov=db
 | `handlers/scheduler.py` | 22 | Timezone, sent-file markers |
 | `services/stock_service.py` | 26 | Blacklist, routing logic, API keys, fallback |
 | `services/crypto_service.py` | 33 | Yahoo/CoinGecko routing, fallback pairs |
-| `services/chart_service.py` | 18 | Matplotlib config, chart generation |
-| **TOTAL** | **434** | ✅ All passing |
+| `services/chart_service.py` | 29 | TradingView-style advanced chart (VP, RSI, MACD) |
+| **TOTAL** | **1135** | ✅ Semua passing |
 
 ## 📱 How to Use
 
@@ -222,7 +240,7 @@ python -m pytest tests/ --cov=utils --cov=services --cov=handlers --cov=db
 | `🎯 Sinyal` | Best BUY signals today |
 | `⭐ Favorit` | Favorite stocks/crypto + notification toggle |
 | `🌙 BSJP` | Buy Afternoon Sell Morning |
-| `⏱️ TF` | Select timeframe |
+| `⏱️ Timeframe` | Select timeframe |
 | `💼 Portfolio` | User portfolio |
 | `🔔 Notifikasi` | Notification settings (toggle menu) |
 | `₿ Crypto` | Crypto signals |
@@ -239,7 +257,7 @@ python -m pytest tests/ --cov=utils --cov=services --cov=handlers --cov=db
 | `/bsjp` | BSJP recommendation (Buy Afternoon Sell Morning) |
 | `/crypto` | Crypto signals |
 | `/tf` or `/timeframe` | Select timeframe (1m, 5m, 15m, 60m) |
-| `/add [CODE]` | Add stock to favorites |
+| `/add [CODE] [PRICE]` | Add stock to favorites, with optional target price (alert harga) |
 | `/remove [CODE]` | Remove from favorites |
 | `/portfolio` or `/pf` | View portfolio |
 | `/buy [CODE] [PRICE] [LOT]` | Record buy position |
@@ -263,12 +281,16 @@ Click **🔔 Notifikasi** button to toggle:
 
 ### Price Alerts
 
+Alert harga dipakai lewat favorit - tidak ada command `/alert*` terpisah:
+
 | Command | Description |
 |---------|-------------|
-| `/alertbuy [CODE] [PRICE]` | Alert when price drops to target |
-| `/alertsell [CODE] [PRICE]` | Alert when price rises to target |
-| `/alerts` | View all alerts |
-| `/alertdel [CODE]` | Delete alert |
+| `/add [CODE] [PRICE]` | Add to favorites, with a target price (alert harga) |
+| `/remove [CODE]` | Remove from favorites (and its alert) |
+| `/favorit` or `/fav` | List favorites + target prices |
+
+Contoh: `/add BBCA 5000` -> bot memberi tahu kalau BBCA menyentuh
+Rp 5.000. Alert ini ikut toggle "Alert Favorit" di menu /notifikasi.
 
 ### Chart Commands
 
@@ -284,12 +306,12 @@ Click **🔔 Notifikasi** button to toggle:
 ```
 /start              → Start bot
 /favorit            → View favorites
-/add BBCA BREN     → Add stock to favorites
-/tf 15              → Change timeframe to 15 minutes
+/add BBCA 5000      → Add stock to favorites (alert at Rp 5.000)
+/tf 15m             → Change timeframe to 15 minutes
 /crypto             → View crypto signals
 /bsjp               → BSJP recommendation
 /notifikasi         → Notification settings menu
-/alertbuy BBCA 9000 → Alert when BBCA drops to 9000
+/add BBCA 9000         → Alert when BBCA drops to 9000
 /chart BBCA 1h 5d   → Generate chart
 ```
 
@@ -486,7 +508,7 @@ teknikal (RSI, MACD, Bollinger Bands, MA, VWAP, ADX, Ichimoku).
 📊 Saham: *683*
 ⏱️ Timeframe: *5 Menit*
 
-💡 _Timeframe = interval candle yg dianalisis_
+💡 _Timeframe = interval candle yang dianalisis_
 • 1m/5m → Scalping (trading cepat, 5-15 menit)
 • 15m/1h → Intraday (trading harian)
 • Default: 5 Menit (cocok untuk pemula)

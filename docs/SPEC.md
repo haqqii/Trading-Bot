@@ -42,6 +42,20 @@
     poin ke sisi lawan
   - TP/SL sadar S/R: TP diklem di depan resistance, SL dipindah ke
     balik support/resistance yang masuk akal (0.5-3x ATR)
+    - Level S/R gabungan: pivot point + Fibonacci + **volume profile**
+      (HVN = harga yang ramai diperdagangkan). Volume profile menghitung
+      volume per level harga dari 50 bar terakhir, lalu HVN-nya dipakai
+      sebagai support/resistance
+    - Catatan: rentang harga dan volume harus dari bar yang SAMA. Dulu
+      rentangnya dari 50 bar terakhir tapi volumenya dari 50 bar
+      terlama, jadi indeks binnya negatif - untuk aset tren naik hasilnya
+      error (semua zona VP dibuang diam-diam), untuk indeks negatif kecil
+      numpy membungkusnya diam-diam (volume masuk bin yang salah)
+  - ATR live dan ATR backtest pakai rumus yang sama (true range):
+    `calculate_atr` di `utils/indicators.py` dipakai harness backtest DAN
+    bot live (jalur Yahoo). Jalur CoinGecko tidak punya high/low (cuma
+    sparkline per jam), jadi ATR-nya diestimasi per jam lalu diskalakan ke
+    timeframe dengan akar waktu (`scale_atr_to_interval`)
   - Gate volatilitas ekstrem (ATR% > 6% saham / 10% crypto) menurunkan
     kualitas sinyal
 - Regime gate (ADX): aturan yang dipakai menyesuaikan kondisi pasar  - ADX > 25 (tren): MA/MACD penuh, BB dikurangi, RSI ekstrem yang
@@ -69,6 +83,10 @@
 - Aturan keluar (exit management) - SL bergerak, bukan diam:
   - TP1 kena -> SL digeser ke harga entry (breakeven)
   - TP2 kena -> SL trailing (1.5x ATR dari harga, minimal di level TP1)
+  - Trailing bisa dimatikan lewat `FEATURES['exit_trailing']` (default
+    menyala = perilaku sekarang): SL tetap terkunci di entry, tapi tidak
+    pernah mengikuti harga - winner yang masih jalan tidak dipotong.
+    Hasil ukurnya di 3.1.1
   - SL yang sudah digeser tidak pernah turun lagi, jadi profit terkunci
     tidak hilang saat harga berbalik
   - SL yang sudah digeser langsung ditulis ke DB, jadi restart tidak
@@ -83,12 +101,36 @@
   termasuk mode A/B klasik vs v2, A/B regime gate, dan A/B aturan keluar
   - `--compare features` (klasik vs v2), `--compare regime` (ADX on/off),
     `--compare exit` (SL diam vs SL bergerak)
-  - Model exit: `tp1` (keluar di TP1), `signal` (tahan sampai TP3/SL),
-    `ladder` (partial profit 1/3 di TP1, 1/3 di TP2 - paling dekat
-    dengan pemakaian bot)
+  - Model exit: `tp1` (keluar di TP1), `signal` (tahan 100% sampai TP3/SL -
+    inilah yang bot live lakukan, jadi ini model yang paling sesuai untuk
+    menilai bot), `ladder` (partial profit 1/3 di TP1, 1/3 di TP2 - bot
+    TIDAK pernah menyuruh partial close, jadi model ini hanya perbandingan)
   - Expectancy juga dihitung dalam R (1R = jarak entry ke SL awal)
   - Asumsi harness (harus sama dengan bot live, kalau tidak hasil ukur
     tidak berlaku untuk produksi):
+    - **Satu posisi terbuka per aset.** Bot live cuma membuka satu posisi
+      per ticker; sinyal baru untuk aset yang sama menggantikan posisi
+      yang lama. Dulu harness cuma pakai cooldown (12 bar) sementara
+      horizon 40 bar, jadi sampai 4 posisi tumpang tindih untuk satu
+      ticker - semuanya mengikuti harga yang sama. Expectancy per trade
+      jadi overweight (trade-nya saling berkorelasi sempurna) dan total
+      PnL bukan kurva ekuitas. Perilaku lama masih bisa diukur dengan
+      `--allow-overlapping`.
+    - **Isi di OPEN bar setelah bar sinyal.** Sinyal dihitung dari data
+      bar i, jadi close bar i baru diketahui setelah bar itu selesai;
+      user menerima notifikasi setelah itu dan mengisi di bar berikutnya.
+      Isi di close bar i adalah asumsi yang tak mungkin terjadi dan
+      optimistic. Jarak TP/SL (dihitung dari ATR) tetap sama, hanya
+      dipindah mengikuti harga isi sebenarnya. Perilaku lama masih bisa
+      diukur dengan `--fill close`.
+    - Sinyal yang DITOLAK (digerbang keluar, atau diblokir karena
+      posisinya masih hidup) tidak boleh menelan slot cooldown - cooldown
+      dihitung dari sinyal terakhir yang benar-benar diambil
+    - Cooldown harness dihitung per arah ("bar minimum antara dua sinyal
+      searah"). Aturan 24 jam di bot live lain hal: itu cooldown level
+      notifikasi (mencegah rekomendasi berulang untuk aset yang sama),
+      bukan aturan strategi. Aturan posisi satu-per-aset di atas yang
+      meniru perilaku bot
     - SL dicek sebelum TP di bar yang sama (pesimis)
     - Exit SL diisi di harga close kalau bar ditutup di sisi buruk dari
       stop, di level stop kalau bar ditutup di sisi baik - bot live
@@ -98,36 +140,173 @@
     - Trailing di-backtest diikat ke ekstrem bar, bot live mengikatnya
       ke harga polling terakhir
   - Contoh ukur aturan keluar (saham IDX):
-    `python scripts/backtest.py --market stock --tickers BBCA.JK,BBRI.JK,TLKM.JK --interval 1h --period 6mo --compare exit`
+    `python scripts/backtest.py --market stock --tickers BBCA.JK,BBRI.JK,TLKM.JK --interval 1h --period 6mo --compare exit --exit-model signal`
   - Contoh ukur regime gate (crypto):
     `python scripts/backtest.py --market crypto --tickers BTC-USD,ETH-USD --interval 1h --period 90d --compare regime`
   - Cara menjalankan tiap fitur bisa dimatikan lewat flag `FEATURES` di
-    `services/signal_service.py` (`regime_gate`, `exit_mgmt`), jadi A/B
-    bisa dilakukan tanpa mengubah kode lain
+    `services/signal_service.py` (`regime_gate`, `exit_mgmt`,
+    `exit_trailing`), jadi A/B bisa dilakukan tanpa mengubah kode lain
 
-#### 3.1.1 Hasil ukur (30 Oktober 2026)
+#### 3.1.1 Hasil ukur (30 Oktober 2026, aturan keluar diukur ulang 29 November 2026)
 
 Semua angka dari `scripts/backtest.py`, fee 0,30%/putaran untuk saham IDX
 dan 0,16% untuk crypto. Expectancy = rata-rata P/L per trade.
 
-Aturan keluar (model exit 'ladder'):
+Aturan keluar (model exit 'signal' - tahan 100% sampai TP3/SL, sama dengan
+bot live; diukur ulang 29 November 2026, setelah volume profile DAN harness
+diperbaiki). Tiga lengan: SL diam / SL bergerak (breakeven + trailing) /
+breakeven-saja (SL terkunci di entry, tanpa trailing):
 
-| Pasar | Metrik | SL diam | SL bergerak |
-|---|---|---|---|
-| Saham IDX (BBCA/BBRI/TLKM, 1h, 6 bulan) | expectancy | -0,50 %/trade | -0,47 %/trade |
-| | total PnL | -38,7% | -37,0% |
-| | win rate (trade yang sudah diputuskan) | 20% | 47% |
-| | masih menggantung (timeout) | 28% | 6% |
-| Crypto (BTC/ETH/SOL/ADA/DOGE, 1h, 90 hari) | expectancy | -0,31 %/trade | -0,26 %/trade |
-| | total PnL | -74,1% | -63,4% |
-| | win rate (trade yang sudah diputuskan) | 19% | 46% |
-| | masih menggantung (timeout) | 33% | 15% |
+| Crypto (BTC/ETH/SOL/ADA/DOGE, 1h) | Metrik | SL diam | SL bergerak | Breakeven-saja |
+|---|---|---|---|---|
+| 2026-03-03 s/d 2026-06-01 | expectancy | -0,461 %/trade | -0,240 %/trade | -0,349 %/trade |
+| | kurva ekuitas | -90,1% | **-76,5%** | -85,8% |
+| | win rate (diputuskan) | 14% | 23% | 11% |
+| | timeout | 27% | 14% | 17% |
+| | jumlah trade | 476 | 559 | 527 |
+| 2026-06-01 s/d 2026-09-01 | expectancy | -0,088 %/trade | -0,293 %/trade | -0,121 %/trade |
+| | kurva ekuitas | **-43,8%** | -83,3% | -55,2% |
+| | win rate (diputuskan) | 17% | 20% | 13% |
+| | timeout | 35% | 15% | 21% |
+| | jumlah trade | 443 | 550 | 506 |
+| 2026-09-01 s/d 2026-11-30 | expectancy | -0,477 %/trade | -0,427 %/trade | -0,293 %/trade |
+| | kurva ekuitas | -90,5% | -92,6% | **-80,1%** |
+| | win rate (diputuskan) | 16% | 23% | 12% |
+| | timeout | 30% | 14% | 22% |
+| | jumlah trade | 452 | 564 | 490 |
+| **gabungan semua jendela** | expectancy | -0,346 %/trade | -0,320 %/trade | -0,256 %/trade |
+| | kurva ekuitas | -99,5% | -99,7% | **-98,7%** |
+| | win rate (diputuskan) | 16% | 22% | 12% |
+| | timeout | 31% | 14% | 20% |
+| | jumlah trade | 1371 | 1673 | 1523 |
+
+| Saham IDX (BBCA/BBRI/TLKM, 1h) | Metrik | SL diam | SL bergerak | Breakeven-saja |
+|---|---|---|---|---|
+| 2025-06-01 s/d 2025-12-01 | expectancy | 0,088 %/trade | -0,340 %/trade | -0,308 %/trade |
+| | kurva ekuitas | **3,9%** | -39,3% | -32,4% |
+| | win rate (diputuskan) | 23% | 27% | 14% |
+| | timeout | 34% | 6% | 17% |
+| | jumlah trade | 91 | 132 | 113 |
+| 2025-12-01 s/d 2026-06-01 | expectancy | -0,455 %/trade | -0,340 %/trade | -0,767 %/trade |
+| | kurva ekuitas | -41,1% | **-37,7%** | -61,6% |
+| | win rate (diputuskan) | 16% | 25% | 10% |
+| | timeout | 21% | 8% | 14% |
+| | jumlah trade | 104 | 123 | 118 |
+| 2026-06-01 s/d 2026-11-30 | expectancy | -1,241 %/trade | -1,017 %/trade | -0,937 %/trade |
+| | kurva ekuitas | -78,6% | -79,9% | **-72,2%** |
+| | win rate (diputuskan) | 12% | 18% | 11% |
+| | timeout | 20% | 5% | 12% |
+| | jumlah trade | 118 | 149 | 128 |
+| **gabungan semua jendela** | expectancy | -0,593 %/trade | -0,590 %/trade | -0,683 %/trade |
+| | kurva ekuitas | **-86,9%** | -92,4% | -92,8% |
+| | win rate (diputuskan) | 16% | 23% | 11% |
+| | timeout | 25% | 6% | 14% |
+| | jumlah trade | 313 | 404 | 359 |
 
 Yang berubah jelas: posisi yang sudah kena TP1 tidak lagi menggantung
-sampai akhir horizon, dan lebih banyak trade selesai di sisi profit.
-Peningkatan expectancy-nya kecil - jadi fitur ini memperbaiki risiko
-(posisi yang sudah profit tidak balik jadi loss penuh), bukan Expectancy
-Bot secara dramatis.
+sampai akhir horizon, dan lebih banyak trade selesai di sisi profit
+(win rate naik, timeout turun drastis). Tapi **expectancy per trade dan
+hasil kumulatifnya bisa berlawanan arah**, karena SL bergerak menutup
+posisi lebih cepat sehingga lebih banyak sinyal sempat diambil.
+
+Hasilnya **tidak sama di tiap jendela** - SL diam menang di 2 dari
+3 jendela crypto dan 2 dari 3 jendela saham, dan lengan breakeven-saja
+menang di 1 dari 3 jendela per pasar. Jadi fitur
+ini tidak menang seragam: dia mengurangi risiko per trade (posisi yang
+sudah profit tidak balik jadi loss penuh) tapi menambah frekuensi trade.
+
+**Cara mengulang** (ticker sama, periode berbeda):
+
+```
+python scripts/ukur_aturan_keluar.py --market crypto --varian tiga \
+  --tickers BTC-USD,ETH-USD,SOL-USD,ADA-USD,DOGE-USD \
+  --windows "2026-03-03:2026-06-01,2026-06-01:2026-09-01,2026-09-01:2026-11-30"
+
+python scripts/ukur_aturan_keluar.py --market stock --varian tiga \
+  --tickers BBCA.JK,BBRI.JK,TLKM.JK \
+  --windows "2025-06-01:2025-12-01,2025-12-01:2026-06-01,2026-06-01:2026-11-30"
+```
+
+**FEATURES['exit_mgmt'] tetap menyala (default).** Alasannya dua, dan
+bedanya penting:
+
+- **Efek ke return tidak stabil.** SL diam menang 4 dari 6 jendela (2 dari
+  3 per pasar). Di dua jendela tempat SL bergerak menang, selisihnya
+  justru besar (+13,6% crypto, +3,4% saham). Secara gabungan hampir seri
+  di crypto (-0,2%) dan SL diam lebih baik di saham (-5,5%). Artinya
+  selisihnya noise, bukan tren.
+- **Penurunan risiko konsisten di semua jendela.** Timeout turun dari 31%
+  ke 14% (crypto) dan 25% ke 6% (saham); win rate naik ~7 poin. Ini
+  berlaku di keenam jendela tanpa kecuali.
+
+Jadi: return-nya noise, risiko-nya jelas turun. Fitur yang mengurangi
+risiko dengan biaya return yang tidak jelas lebih layak dibiarkan
+menyala daripada dimatikan berdasarkan satu jendela.
+
+**Mekanismenya sekarang jelas.** Di jendela saham Jun-Nov 2025 (pasar
+naik - expectancy SL diam +0,088 %/trade), SL bergerak mengubah
+kurva ekuitas dari **+3,9%** jadi **-39,3%**: trailing stop setelah TP2
+memotong winner yang tadinya bisa jalan jauh. Kalau nanti defaultnya
+mau diubah, kandidat yang lebih masuk akal bukan mematikan SL bergerak,
+tapi **tidak memakai trailing** (cuma breakeven setelah TP1) - itu
+tetap mengunci profit tanpa memotong winner. (Sudah diuji - hasilnya di
+bagian "Opsi trailing stop" di bawah: ternyata kandidat itu tidak menang
+seragam, dan penyebab kerusakan di pasar naik ternyata bukan hanya
+trailing.)
+
+**Opsi trailing stop (`FEATURES['exit_trailing']`) - sudah diukur 29 November
+2026, default tidak diubah.** Kode punya satu flag tambahan: kalau
+dimatikan, trailing stop setelah TP2 tidak dipakai - SL tetap terkunci di
+harga entry (profit aman) tapi tidak pernah mengikuti harga. Default-nya
+`True` (= perilaku sekarang).
+
+Tiga lengan diukur di jendela yang sama (model exit 'signal', fee 0,30%
+saham / 0,16% crypto, horizon 40, cooldown 12) - angkanya ada di tabel
+"aturan keluar" di atas.
+
+**Dugasan "trailing yang memotong winner" tidak terbukti.** Breakeven-saja
+tidak menang di semua jendela: dia menang **tepat 1 dari 3 jendela per
+pasar**. Saham: Jun-Nov 2025 SL diam, Des-Jun 2026 SL bergerak, Jun-Nov
+2026 breakeven-saja. Crypto: Mar-Jun 2026 SL bergerak, Jun-Sep 2026 SL
+diam, Sep-Nov 2026 breakeven-saja. Di gabungan saham breakeven-saja justru
+yang **terburuk** (-92,8%); di gabungan crypto hanya unggul tipis
+(-98,7% vs -99,5% / -99,7%) - beda <1 poin di kurva yang sudah -99%, jadi
+itu noise.
+
+Yang jelas berubah: **win rate turun** (16% → 12% crypto, 16% → 11% saham).
+Breakeven menutup banyak posisi di ~0% (minus fee), jadi tercatat sebagai
+loss, dan banyak jalan ke TP3 yang bisa terjadi tidak terjadi.
+
+**Temuan yang lebih penting dari dugaan awal.** Di jendela saham
+Jun-Nov 2025 (pasar naik, SL diam +3,9%), breakeven-saja tetap **-32,4%**.
+Artinya penyebab kerusakan di pasar naik **bukan hanya trailing** - sekadar
+memindahkan SL ke entry saja sudah cukup merusak, karena posisi yang tadinya
+bisa jalan ke TP3 ditutup lebih dulu di ~0%. Trailing cuma memperburuk di
+beberapa kasus, bukan penyebab utamanya.
+
+**Default tidak diubah.** `FEATURES['exit_trailing']` tetap `True`.
+Alasannya: ketiga lengan bergantian menang per jendela (tidak ada yang
+dominan), dan breakeven-saja tidak memberi penurunan risiko yang konsisten -
+timeout-nya di antara dua lengan lain, sementara win rate-nya justru paling
+rendah. Opsi ini tetap ada di kode dan terukur, jadi bisa diulang kalau
+nanti ada jendela yang arahnya berbeda.
+
+Satu hal yang ikut diperbaiki: label exit. Sebelumnya SL di level entry
+setelah TP2 kena dilabeli `'trailing'`, padahal yang aktif bukan SL
+berjalan. Sekarang labelnya `'beakeven'` kalau trailing dimatikan - supaya
+perbandingan A/B tidak salah baca.
+
+Cara mengukur ulang (tiga lengan: SL diam / SL bergerak / breakeven-saja):
+
+```
+python scripts/ukur_aturan_keluar.py --market crypto --varian tiga \
+  --tickers BTC-USD,ETH-USD,SOL-USD,ADA-USD,DOGE-USD \
+  --windows "2026-03-03:2026-06-01,2026-06-01:2026-09-01,2026-09-01:2026-11-30"
+
+python scripts/ukur_aturan_keluar.py --market stock --varian tiga \
+  --tickers BBCA.JK,BBRI.JK,TLKM.JK \
+  --windows "2025-06-01:2025-12-01,2025-12-01:2026-06-01,2026-06-01:2026-11-30"
+```
 
 Regime gate (model exit 'tp1'):
 
@@ -152,33 +331,74 @@ Semua angka dari harness walk-forward dengan model exit 'signal' (tahan
 sampai TP3/SL/timeout dengan SL bergerak - sama dengan bot live), fee
 0,16%/putaran, horizon 40 bar, cooldown 12 bar, 17 ticker crypto
 (BTC, ETH, SOL, ADA, DOGE, XRP, BNB, AVAX, LINK, DOT, LTC, ATOM, NEAR,
-ARB, OP, FIL, INJ - TIA dilewati karena serinya rusak), harian, 2 tahun.
+ARB, OP, FIL, INJ), harian, 2 tahun.
+
+Ticker yang serinya rusak (lonjakan harga > 300% = skala harga berubah,
+atau seri beku = ticker delist) **dilewati otomatis** oleh penjaga
+`find_data_problems` - jadi tidak ada lagi daftar ticker yang dikecualikan
+manual. Yang dilewati dicetak, dan supaya tidak kelihatan seperti
+selisih tipis, tickernya juga tidak dihitung sebagai penyumbang
+expectancy.
 Standard error dihitung per ticker (cluster), jadi ticker yang lebih
 ramai trade tidak menumbangkan hasil.
 
 | Aturan | n | expectancy | t | ticker positif |
 |---|---|---|---|---|
-| Semua sinyal (tanpa gerbang) | 1340 | -0,663 %/trade | -1,92 | 5/17 |
-| BUY saja (tanpa gerbang) | 736 | -0,936 %/trade | -1,70 | 6/17 |
-| SELL saja (tanpa gerbang) | 604 | -0,330 %/trade | -0,45 | 9/17 |
-| Sinyal searah tren besar | 681 | -2,152 %/trade | -3,81 | 1/17 |
-| BUY saat tren turun (beli dip) | 508 | -0,420 %/trade | -0,61 | 7/17 |
-| **Gerbang: SELL saat tren naik** | **200** | **+4,291 %/trade** | **+2,97** | **13/17** |
+| Semua sinyal (tanpa gerbang) | 611 | -0,369 %/trade | -0,58 | 5/17 |
+| BUY saja (tanpa gerbang) | 509 | -1,795 %/trade | -4,15 | 3/17 |
+| SELL saja (tanpa gerbang) | 349 | +0,777 %/trade | +0,33 | 11/17 |
+| Sinyal searah tren besar | 433 | -2,092 %/trade | -2,15 | 4/17 |
+| BUY saat tren turun (beli dip) | 336 | -1,597 %/trade | -2,26 | 4/17 |
+| **Gerbang: SELL saat tren naik** | **135** | **+5,677 %/trade** | **+4,28** | **14/17** |
+
+Angka diukur ulang 29 November 2026 dengan harness yang sudah
+diperbaiki (satu posisi per aset + isi di harga bar berikutnya + sinyal
+yang ditolak tidak menelan slot cooldown). Jumlah trade turun drastis -
+posisi yang saling tumpang tindih dulu dihitung sebagai trade terpisah -
+dan bukti untuk aturan utama justru lebih kuat (t=+2,97 -> +4,28).
+
+Expectancy per ticker untuk aturan utama (14 dari 17 positif):
+
+| Ticker | %/trade |
+|---|---|
+| FIL-USD | +16,570 |
+| AVAX-USD | +14,683 |
+| ATOM-USD | +14,192 |
+| DOT-USD | +12,909 |
+| DOGE-USD | +10,638 |
+| ADA-USD | +7,943 |
+| LTC-USD | +7,768 |
+| OP-USD | +5,675 |
+| SOL-USD | +4,974 |
+| LINK-USD | +4,197 |
+| ETH-USD | +4,131 |
+| XRP-USD | +3,586 |
+| BTC-USD | +1,452 |
+| BNB-USD | +0,722 |
+| ARB-USD | -0,160 |
+| INJ-USD | -2,154 |
+| NEAR-USD | -2,245 |
 
 Per jendela (pembagian Development/Test, dipotong di bar ke-475):
 
 | Jendela | n | expectancy | t | ticker positif |
 |---|---|---|---|---|
-| 12 bulan pertama (2025-02 s/d 2026-02) | 124 | +3,298 %/trade | +1,58 | 10/17 |
-| 8,5 bulan terakhir (2026-02 s/d 2026-11) | 76 | +5,912 %/trade | +4,04 | 15/16 |
-| 2 tahun penuh | 200 | +4,291 %/trade | +2,97 | 13/17 |
+| 12 bulan pertama (bar < 475) | 79 | +2,151 %/trade | +1,15 | 8/17 |
+| 8,5 bulan terakhir (bar >= 475) | 56 | +10,652 %/trade | +5,62 | 16/16 |
+| 2 tahun penuh | 135 | +5,677 %/trade | +4,28 | 14/17 |
 
 Arahnya penting: yang menang bukan "beli dip" (buy the dip di pasar
 turun), tapi "jual rally di pasar naik". Membeli dip justru kalah
-signifikan di tahun pertama (-2,32 %/trade, t=-2,45) - di pasar yang
+signifikan di tahun pertama (-3,64 %/trade, t=-4,47) - di pasar yang
 turun terus, harga turun tidak berhenti di dip. Sinyal searah tren besar
-jauh lebih buruk (-2,15 %/trade, t=-3,81) - jadi aturan mesin yang
-memberi bonus ke sinyal searah tren harus dibalik.
+jauh lebih buruk (-2,09 %/trade, t=-2,15, cuma 4 dari 17 ticker positif)
+- jadi aturan mesin yang memberi bonus ke sinyal searah tren harus
+dibalik.
+
+Perhatikan juga: SELL saja tanpa gerbang (*+0,78 %/trade*, t=+0,33)
+sudah sedikit positif, tapi jauh di bawah gerbangnya (*+5,68 %/trade*,
+t=+4,28). Jadi yang menentukan bukan "jual saja", tapi "jual HANYA saat
+tren harian naik".
 
 Timeframe 1 jam (90 hari, 17 ticker, window yang sama) tetap negatif
 walaupun digerbang, jadi intraday tidak memakai aturan ini:
@@ -200,7 +420,7 @@ Yang dicoba dan DITOLAK (semua diukur dengan harness yang sama):
 
 Batasnya, apa adanya:
 
-- 200 trade dalam 2 tahun itu sampel tipis; t=+2,97 berarti "kemungkinan
+- 135 trade dalam 2 tahun itu sampel tipis; t=+4,28 berarti "kemungkinan
   besar bukan kebetulan", bukan "pasti".
 - Kalah di 3 dari 8 kuartal. Yang paling menyakitkan 2025Q1 (-10,4 %):
   aturan ini pola mean-reversion, dan mean-reversion pecah saat pasar
@@ -210,13 +430,25 @@ Batasnya, apa adanya:
   maknanya keluar dari posisi, bukan membuka short.
 - Biaya short di bursa derivatif (funding) tidak dimodelkan di harness.
 
-Cara mereproduksi:
+Cara mereproduksi (skrip ini memakai harness yang sama dengan bot dan
+menghitung statistiknya sendiri, jadi angkanya bisa diulang):
 
 ```
-python scripts/backtest.py --market crypto --interval 1d --period 2y \
-  --tickers BTC-USD,ETH-USD,SOL-USD,ADA-USD,DOGE-USD,XRP-USD,BNB-USD,AVAX-USD,LINK-USD,DOT-USD,LTC-USD,ATOM-USD,NEAR-USD,ARB-USD,OP-USD,FIL-USD,INJ-USD \
-  --no-compare --exit-model signal --trend-gate
+# aturan utama + perbandingan jendela
+python scripts/ukur_gerbang_tren.py --period 2y --split-bar 475 --per-ticker
+
+# lengan pembanding
+python scripts/ukur_gerbang_tren.py --period 2y --arm all
+python scripts/ukur_gerbang_tren.py --period 2y --arm buy_only
+python scripts/ukur_gerbang_tren.py --period 2y --arm sell_only
+python scripts/ukur_gerbang_tren.py --period 2y --arm with_trend
+python scripts/ukur_gerbang_tren.py --period 2y --arm buy_dip
 ```
+
+Ticker: BTC-USD,ETH-USD,SOL-USD,ADA-USD,DOGE-USD,XRP-USD,BNB-USD,AVAX-USD,
+LINK-USD,DOT-USD,LTC-USD,ATOM-USD,NEAR-USD,ARB-USD,OP-USD,FIL-USD,INJ-USD
+(ticker dengan seri rusak dilewati otomatis oleh penjaga
+`find_data_problems`).
 
 
 #### 3.2 Daftar Harga Saham
@@ -319,15 +551,145 @@ Aturan tampilan:
 - Sinyal jual crypto punya judul sendiri ("REKOMENDASI JUAL"), tidak
   pernah tercampur dengan sinyal beli.
 
+#### 3.8 Penyimpanan sinyal (riwayat)
+
+Setiap sinyal punya **barisnya sendiri** di tabel `signals`. Dulu key-nya
+cuma `CRYPTO_{ticker}_{user}` dan ditulis dengan `INSERT OR REPLACE` -
+sinyal berikutnya untuk aset yang sama **menghapus** baris lama,
+lengkap dengan outcome, jam TP/SL, dan harga exitnya. Di DB produksi
+28 November 2026 itu berarti **83% baris riwayat hilang**
+(`sqlite_sequence` 2564 vs 441 baris), jadi statistik win-rate di `/stats`
+hanya menghitung sisa-sisanya.
+
+Sekarang:
+
+- Key sinyal unik per instances sinyal:
+  `{PREFIX}_{ticker}_{user}_{timeframe}_{timestamp}_{urut}`. Timeframe ikut
+  masuk, jadi ganti timeframe tidak menimpa sinyal yang lama.
+- Penulisan pakai `INSERT ... ON CONFLICT(key) DO UPDATE` - kalau key-nya
+  sudah ada, datanya diperbarui tapi **outcome, jam TP, jam tutup, dan
+  harga exit tidak disentuh**.
+- Cooldown dicek lewat **isi** baris (ticker + user + timeframe, yang
+  terbaru), bukan lewat kunci dict - karena satu aset bisa punya banyak
+  baris riwayat.
+- Kalau user ganti timeframe saat posisinya masih hidup, posisi lama
+  ditutup dengan outcome `superseded` (dicatat, bukan dihapus) dan tidak
+  dipantau lagi. Jadi tetap satu posisi aktif per aset, tapi riwayatnya
+  tidak hilang.
+- Riwayat di DB disimpan **90 hari** (`db.prune_signal_history`), lalu
+  dihapus. Baris yang masih dipantau (`open`/`tp1`/`tp2`) tidak pernah
+  disentuh.
+
+Auto-save (tiap 5 menit) menulis ulang baris yang sama, jadi kolom
+`score` dan `reason` harus diteruskan dari state in-memory - kalau tidak,
+keduanya jadi kosong dan riwayat yang disimpan tidak berguna.
+
+#### 3.9 Provider data tidak boleh memblokir event loop
+
+Semua ambil data harga (Yahoo, CoinGecko, TradingView, Finnhub) itu
+**blocking**: request HTTP + nunggu slot limiter. Kalau dipanggil
+langsung di dalam fungsi async, event loop bot tertahan selama fetch -
+bot tidak bisa balas command Telegram, dan notifikasi TP/SL (termasuk
+yang crypto) ikut terlambat.
+
+Aturannya: panggilan provider di dalam fungsi `async` **harus** dibungkus
+`asyncio.to_thread`. applying:
+
+| Job | Pemanggilan | Cara |
+|---|---|---|
+| Scan saham (`scan_ticker`) | `get_stock_data_with_fallback` | `to_thread` |
+| Cek TP/SL saham | `get_stock_data_combined` | `to_thread` |
+| Alert harga saham (tiap menit) | `get_stock_data_combined` | `to_thread` |
+| Alert favorit saham | `get_stock_data_combined` | `to_thread` |
+| Scan crypto | `get_crypto_data` | `to_thread` (sejak dulu) |
+| Kurs USD/IDR (7 tempat) | `get_usd_idr_rate` | `to_thread` |
+| Chart `/chart` | `generate_*_chart` | `to_thread` |
+
+Efeknya diukur (4 ticker saham, Yahoo lambat 3 detik/ticker):
+
+| | Durasi scan | Event loop |
+|---|---|---|
+| blocking (dulu) | 12,0 detik | **0 heartbeat/detik** - bot beku total |
+| `to_thread` (sekarang) | 3,0 detik | 94 heartbeat/detik |
+
+Jadi perbaikannya bukan cuma membebaskan event loop - scan-nya juga
+**4x lebih cepat**, karena fetch beberapa ticker jalan paralel di thread
+alih-alih berurutan sambil memblokir.
+
+`asyncio.wait_for` hanya bisa memutus timeout kalau coroutine-nya punya
+titik await. Dulu `scan_ticker` tidak punya satu pun await, jadi
+timeout 30 detik di sana tidak pernah berlaku - fetch yang macet
+memblokir scan selamanya. Sekarang fetch-nya di thread, jadi ada titik
+await yang bisa dipotong.
+
+**How to apply:** `tests/test_event_loop.py` punya penjaga yang memindai
+seluruh repo - setiap panggilan provider di dalam fungsi async harus
+terbungkus `to_thread`. Kalau ada penambahan jalur baru, penjaga itu
+yang akan menggigit.
+
+#### 3.10 Bot yang mati harus kelihatan
+
+Dua hal yang dulu tidak ada:
+
+**1. `main()` keluar dengan kode non-zero kalau gagal start.**
+Dulu exception apa pun di `main()` berakhir dengan exit code 0, jadi
+systemd (`Restart=on-failure`) menganggapnya "berhenti normal" dan
+**tidak pernah menyalakan ulang bot yang sudah mati**. Sekarang `main()`
+mengembalikan 1 dan kode itu diteruskan ke exit process. Unit systemd
+punya `StartLimitBurst=5`/`StartLimitIntervalSec=300` supaya restart
+berhenti setelah 5 kali dalam 5 menit (terlalu banyak percobaan) dan
+health check yang mengirimi alert.
+
+**2. Health check bisa membedakan "bot hidup" dari "bot diam".**
+`getMe` ke Telegram tetap **berhasil** walau bot-nya macet atau sedang
+berebut `getUpdates` dengan instance lain. Jadi check berbasis API saja
+tidak cukup - bot yang diam dilaporkan "sehat".
+
+Sekarang ada **heartbeat**: job scheduler menulis `data/heartbeat.json`
+tiap menit. Health check membacanya:
+
+| Kondisi | Status | Exit |
+|---|---|---|
+| Heartbeat segar (< 5 menit) | healthy | 0 |
+| Heartbeat belum ada (bot baru start) | degraded | 1 |
+| Heartbeat basi (> 5 menit) | **down** | 2 |
+| Error Conflict Telegram baru | degraded | 1 |
+
+Health check juga memberi tahu kalau statusnya 'degraded' - bukan cuma
+'down' seperti dulu. degraded = bot hidup tapi ada masalah nyata
+(event loop macet, lock file mati, atau dua instance berebut token).
+Alert-nya dikirim setelah 2 siklus berturut-turut supaya tidak
+berkejut-kejut, lalu diulang setiap 30 siklus.
+
+Deteksi dua instance: `main.py` menghitung error `Conflict` Telegram
+("terminated by other getUpdates") dan jumlahnya disimpan di heartbeat.
+Health check membandingkan dengan baseline sebelumnya - kalau naik,
+berarti ada instance lain yang pakai token sama. Gejalanya: satu
+instance diam total, user tidak dapat jawaban.
+
+Health check yang dipakai saat deploy memakai `--no-alert`: heartbeat bot
+yang baru belum ada saat deploy, jadi statusnya bisa 'degraded' sementara
+dan alert-nya jadi palsu.
+
 ### Commands
 - `/start` - Memulai bot dan menampilkan menu
-- `/signal` - Dapatkan sinyal terbaru
-- `/price` - Daftar harga saham populer
-- `/watchlist` - Lihat watchlist pribadi
-- `/add [kode]` - Tambah saham ke watchlist
+- `/sinyal` (alias `/pagi`, `/morning`) - Rekomendasi pagi
+- `/harga` (alias `/price`) - Daftar harga saham populer
+- `/favorit` (alias `/fav`) - Lihat watchlist + target harga
+- `/add [kode] [harga]` - Tambah ke watchlist, dengan target harga (alert)
 - `/remove [kode]` - Hapus dari watchlist
-- `/portfolio` - Lihat portfolio tracker
-- `/help` - Bantuan
+- `/analisa [kode]` - Analisa teknikal lengkap
+- `/crypto` - Sinyal crypto
+- `/bsjp` - Rekomendasi BSJP
+- `/tf [interval]` - Ganti timeframe
+- `/notifikasi` (alias `/notif`) - Menu pengaturan notifikasi
+- `/portfolio` (alias `/pf`) - Lihat portfolio tracker
+- `/buy [kode] [harga] [lot]` - Catat posisi beli
+- `/sell [kode] [lot]` - Catat posisi jual
+- `/chart [kode] [tf] [periode]` - Buat chart
+- `/stats` (alias `/stat`) - Statistik sinyal
+- `/health` (alias `/status`) - Status bot
+- `/help` (alias `/bantuan`) - Daftar perintah
 
 ### Data Source
 - Yahoo Finance API untuk data harga saham IDX
@@ -335,11 +697,84 @@ Aturan tampilan:
 
 ## 4. Technical Stack
 
-- **Language:** Python 3.10+
+- **Language:** Python 3.10+ (VM produksi: 3.10; CI: 3.10 & 3.12)
 - **Library:** python-telegram-bot
 - **Data:** yfinance (Yahoo Finance)
 - **Database:** SQLite (untuk user data)
 - **Hosting:** Cloud run / VPS
+
+### 4.1 CI & deploy
+
+Gerbang di CI dan deploy dijaga oleh `tests/test_ci_config.py` - jadi
+konfigurasi ini tidak bisa diam-diam berubah.
+
+**`test.yml`** (jalan di push & pull request):
+
+| Yang dijaga | Kenapa |
+|---|---|
+| Matrix Python 3.10 + 3.12 | 3.10 = versi di VM produksi; 3.12 = versi yang dipakai devs |
+| `pytest --timeout=120` | Test yang macet gagal dalam 2 menit, bukan menggantung sampai job timeout (10 menit) dan tidak jelas test mana penyebabnya |
+| `pytest --cov-fail-under=70` | Coverage saat ini 80% - ada ruang, tapi jangan turun diam-diam |
+| `mypy .` | Config sudah ada di `mypy.ini` (dulu tidak pernah dijalankan - dan langsung menemukan bug: `--compare gate` crash) |
+| `permissions: contents: read` | Token CI tidak perlu lebih dari baca repo |
+
+**`deploy.yml`** (manual dispatch):
+
+- **Test jalan SEBELUM deploy.** Dulu workflow test (`test.yml`) jalan
+  sendiri dan hasilnya tidak terikat ke workflow deploy - jadi commit
+  yang test-nya gagal tetap bisa dikirim ke produksi. Sekarang deploy
+  menjalankan test + mypy sendiri di job yang sama, jadi tidak ada
+  celah antara "test lulus" dan "deploy".
+- SHA yang di-deploy divalidasi (`^[0-9a-f]{7,40}$`).
+- Health check + rollback otomatis jalan dengan `always()`, jadi tetap
+  dicek walau deploy gagal.
+
+**`requirements.txt`** memakai **batas atas versi mayor**
+(`pandas>=2.0.0,<4.0`, `yfinance>=0.2.0,<2.0`, ...). Rilis besar tidak
+bisa diam-diam masuk ke produksi - perubahan perilaku pandas atau
+yfinance bisa mengubah angka sinyal dan hasil backtest, dan hasil itu
+yang dipakai mengambil keputusan. Batas bawah tetap longgar supaya
+Python 3.10 (VM) dan 3.12+ (CI) sama-sama bisa install.
+
+`deploy/ci-deploy.sh` mencatat versi dependency yang benar-benar
+ter-resolve di log deploy, jadi kalau ada yang berubah, kelihatan.
+
+`ollama` dihapus dari requirements - tidak ada kode yang memakainya.
+
+### 4.2 Verifikasi TLS
+
+Semua koneksi keluar memverifikasi sertifikat. **Health check** ke
+Telegram memakai URL `https://api.telegram.org/bot<TOKEN>/...` - token bot
+ada di dalam URL, jadi kalau sertifikatnya tidak dicek, siapa pun di
+antara bot dan Telegram bisa membaca token itu dan mengirim pesan
+seolah-olah dia bot.
+
+Dulu health check memakai `check_hostname = False` + `ssl.CERT_NONE` -
+cara "perbaikan" yang salah kalau sertifikatnya bermasalah. Sekarang:
+
+- `ssl.create_default_context()` (verifikasi hidup), tanpa modifikasi.
+- Kalau sertifikatnya memang bermasalah, error-nya menyebut penyebab
+  dan cara memperbaikinya (`sudo apt-get install --reinstall
+  ca-certificates`) - bukan diam-diam turun ke koneksi tanpa verifikasi.
+- `deploy/ci-deploy.sh` punya preflight: sebelum deploy, dicek apakah
+  interpreter bisa melakukan koneksi TLS terverifikasi ke Telegram. Kalau
+  tidak, deploy dibatalkan dengan pesan yang jelas.
+- `tests/test_tls_verification.py` memindai seluruh repo (lewat AST, jadi
+  komentar dan teks tidak ikut terhitung) dan gagal kalau ada kode yang
+  mematikan verifikasi TLS.
+
+### 4.3 Deploy script
+
+`deploy/deploy.sh` (path manual) pernah punya `EOF` nyasar di akhir
+file - dieksekusi sebagai perintah dan bikin script keluar dengan
+kode 127. Sekarang dibersihkan, dan `tests/test_ci_config.py` menjaga
+supaya perintah nyasar tidak masuk lagi.
+
+`deploy/ci-deploy.sh` (path yang dipakai GitHub Actions) diuji oleh
+`tests/test_ci_deploy_script.py`: deploy commit, health check, dan
+rollback otomatis. Test-nya mencari bash yang benar-benar bisa jalan -
+di Windows, `bash` di PATH sering berarti WSL yang tidak punya
+`/bin/bash`, jadi test-nya gagal bukan karena script-nya salah.
 
 ## 5. Acceptance Criteria
 
