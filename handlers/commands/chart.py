@@ -1,4 +1,5 @@
 """Chart command - generate price chart for stocks/crypto."""
+import asyncio
 import logging
 from utils.time_utils import wib_strftime
 from telegram import Update
@@ -56,11 +57,19 @@ async def chart_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"📊 Generating chart for `{ticker}`...", parse_mode='Markdown')
 
     try:
+        # Generate chart = request Yahoo + render matplotlib, jadi-blocking.
+        # Kalau dipanggil langsung di handler async, event loop bot tertahan
+        # selama itu - command lain dan notifikasi TP/SL ikut terlambat.
+        # Jalankan di thread.
         if is_crypto:
-            img_buf = chart_service.generate_crypto_chart(ticker, interval=interval, period=period)
+            img_buf = await asyncio.to_thread(
+                chart_service.generate_crypto_chart, ticker,
+                interval=interval, period=period)
         else:
             full_ticker = ticker if ticker.endswith('.JK') else ticker + '.JK'
-            img_buf = chart_service.generate_price_chart(full_ticker, interval=interval, period=period)
+            img_buf = await asyncio.to_thread(
+                chart_service.generate_price_chart, full_ticker,
+                interval=interval, period=period)
 
         if img_buf is None:
             await update.message.reply_text(f"❌ Gagal generate chart untuk `{ticker}`.", parse_mode='Markdown')

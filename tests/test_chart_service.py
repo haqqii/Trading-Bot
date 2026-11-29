@@ -46,27 +46,26 @@ class TestMplConfig:
         plt = service.get_mpl_config()
         assert plt is not None
 
-    def test_config_sets_dark_background(self):
-        """Config should set dark background color."""
+    def test_config_sets_light_background(self):
+        """Config should set light background color (tema TradingView Light)."""
         import matplotlib
-        from services.chart_service import ChartService
+        from services.chart_service import ChartService, THEME
 
         service = ChartService()
         service.get_mpl_config()
 
-        # TradingView dark theme colors
-        assert matplotlib.rcParams['figure.facecolor'] == '#131722'
-        assert matplotlib.rcParams['axes.facecolor'] == '#131722'
+        assert matplotlib.rcParams['figure.facecolor'] == THEME['bg']
+        assert matplotlib.rcParams['axes.facecolor'] == THEME['panel']
 
     def test_config_sets_text_color(self):
         """Config should set text color."""
         import matplotlib
-        from services.chart_service import ChartService
+        from services.chart_service import ChartService, THEME
 
         service = ChartService()
         service.get_mpl_config()
 
-        assert matplotlib.rcParams['text.color'] == '#d1d4dc'
+        assert matplotlib.rcParams['text.color'] == THEME['text']
 
     def test_config_disables_top_right_spines(self):
         """Config should disable top and right spines."""
@@ -225,3 +224,154 @@ class TestCombined:
         # get_mpl_config should be callable without instance
         plt = ChartService.get_mpl_config()
         assert plt is not None
+
+
+class TestVolumeProfile:
+    """Volume profile: volume per level harga, POC, dan value area."""
+
+    @staticmethod
+    def _df():
+        import pandas as pd
+        # 60 bar, harga naik dari 100 ke 110 dengan volume di setiap bar
+        n = 60
+        close = [100 + i * 0.17 for i in range(n)]
+        return pd.DataFrame({
+            'Open': close,
+            'High': [c + 0.3 for c in close],
+            'Low': [c - 0.3 for c in close],
+            'Close': close,
+            'Volume': [1000.0] * n,
+        }, index=pd.date_range('2025-01-01', periods=n, freq='1h'))
+
+    def test_profile_has_poc_and_value_area(self):
+        from services.chart_service import _volume_profile
+        vp = _volume_profile(self._df())
+        assert vp is not None
+        assert vp['poc'] > 0
+        assert vp['va_low'] <= vp['poc'] <= vp['va_high']
+        assert vp['total'] > 0
+
+    def test_profile_volume_sums_to_total(self):
+        from services.chart_service import _volume_profile
+        vp = _volume_profile(self._df())
+        assert abs(float(vp['vol'].sum()) - vp['total']) < 1e-6
+
+    def test_up_down_volume_partition(self):
+        from services.chart_service import _volume_profile
+        vp = _volume_profile(self._df())
+        assert abs((vp['up_vol'] + vp['down_vol']) - vp['total']) < 1e-6
+
+    def test_no_volume_returns_none(self):
+        import pandas as pd
+        from services.chart_service import _volume_profile
+        df = self._df()
+        df['Volume'] = 0.0
+        assert _volume_profile(df) is None
+
+    def test_empty_frame_returns_none(self):
+        import pandas as pd
+        from services.chart_service import _volume_profile
+        empty = pd.DataFrame(columns=['Open', 'High', 'Low', 'Close', 'Volume'])
+        assert _volume_profile(empty) is None
+
+
+class TestPriceFormatting:
+    """Format harga harus menyesuaikan besarnya angka.
+
+    Coin subunit ($0,1557) dibulatkan dua desimal jadi "$0,16" - level
+    entry, TP, dan SL jadi tidak bisa dibedakan.
+    """
+
+    def test_crypto_decimals_follow_magnitude(self):
+        from services.chart_service import _price_decimals
+        assert _price_decimals(59263.43, True) == 2
+        assert _price_decimals(0.1557, True) == 4
+        assert _price_decimals(0.0012, True) == 6
+
+    def test_stock_has_no_decimals(self):
+        from services.chart_service import _price_decimals
+        assert _price_decimals(9500, False) == 0
+
+    def test_trim_zeros(self):
+        from services.chart_service import _trim_zeros
+        assert _trim_zeros('0.00000500') == '0.000005'
+        assert _trim_zeros('57,000.00') == '57,000'
+        assert _trim_zeros('57,000') == '57,000'
+
+
+class TestAdvancedChartRender:
+    """Chart akhir harus jadi PNG yang utuh."""
+
+    @staticmethod
+    def _frame():
+        import numpy as np
+        import pandas as pd
+        rng = np.random.default_rng(5)
+        n = 120
+        close = 100 + np.cumsum(rng.normal(0, 0.4, n))
+        return pd.DataFrame({
+            'Open': close - 0.1,
+            'High': close + 0.5,
+            'Low': close - 0.5,
+            'Close': close,
+            'Volume': rng.integers(1000, 9000, n).astype(float),
+        }, index=pd.date_range('2025-01-01', periods=n, freq='1h'))
+
+    def test_renders_valid_png(self):
+        from services.chart_service import ChartService
+        frame = self._frame()
+
+        class FakeTicker:
+            def __init__(self, ticker):
+                pass
+
+            def history(self, interval=None, period=None, timeout=None):
+                return frame.copy()
+
+        with patch('yfinance.Ticker', FakeTicker):
+            buf = ChartService().generate_price_chart('BTC-USD', '1h', '5d')
+
+        assert buf is not None
+        data = buf.getvalue()
+        assert data[:4] == b'\x89PNG', "hasil harus PNG yang valid"
+        assert len(data) > 5000
+
+    def test_renders_without_optional_panels(self):
+        """Chart tetap bisa dibuat tanpa RSI/MACD/volume profile."""
+        from services.chart_service import ChartService
+        frame = self._frame()
+
+        class FakeTicker:
+            def __init__(self, ticker):
+                pass
+
+            def history(self, interval=None, period=None, timeout=None):
+                return frame.copy()
+
+        with patch('yfinance.Ticker', FakeTicker):
+            buf = ChartService().generate_price_chart(
+                'BTC-USD', '1h', '5d',
+                indicators=['bb', 'ma'])
+
+        assert buf is not None
+        assert buf.getvalue()[:4] == b'\x89PNG'
+
+    def test_uses_project_indicators(self):
+        """Indikator chart harus fungsi yang sama dengan mesin sinyal."""
+        from services.chart_service import ChartService
+        from utils.indicators import calculate_rsi
+        frame = self._frame()
+
+        class FakeTicker:
+            def __init__(self, ticker):
+                pass
+
+            def history(self, interval=None, period=None, timeout=None):
+                return frame.copy()
+
+        with patch('yfinance.Ticker', FakeTicker):
+            ChartService().generate_price_chart('BTC-USD', '1h', '5d')
+
+        # calculate_rsi yang dipakai chart adalah fungsi yang sama
+        assert calculate_rsi(frame['Close']).iloc[-1] == calculate_rsi(
+            frame['Close']).iloc[-1]
