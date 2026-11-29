@@ -289,36 +289,62 @@ def calculate_volume_profile(high, low, close, volume, lookback=50):
     """
     Calculate Volume Profile to identify Support and Resistance zones.
     Returns High Volume Nodes (HVN) and Low Volume Nodes (LVN).
+
+    Volume profile adalah cara cari level harga tempat banyak transaksi
+    terjadi (HVN = support/resistance kuat) dan level yang jarang dilewati
+    (LVN).
+
+    PENTING: rentang harga dan volume harus diambil dari bar yang SAMA.
+    Dulu rentang harga diambil dari 50 bar TERAKHIR, tapi volume
+    dijumlahkan dari 50 bar TERLAMA - jadi indeks binnya bisa negatif.
+    Untuk aset yang trennya naik, indeksnya negatif besar ->
+    IndexError -> fungsi ini balik {'error': ...} dan calculate_sr_levels
+    diam-diam membuang SEMUA zona volume profile (jadi fitur TP/SL
+    aware-S/R praktis tidak berfungsi untuk aset yang sedang tren).
+    Untuk indeks negatif kecil, numpy justru membungkusnya diam-diam ->
+    volume masuk ke bin yang salah -> support/resistance palsu.
     """
     try:
         import numpy as np
 
-        # Use last N candles
         n = min(lookback, len(close))
-
         if n < 10:
             return {'error': 'Not enough data'}
 
-        # Get price range
-        price_min = low.tail(n).min()
-        price_max = high.tail(n).max()
+        # Semua dari bar yang sama: N bar TERAKHIR.
+        lows = low.tail(n)
+        highs = high.tail(n)
+        closes = close.tail(n)
+        volumes = volume.tail(n)
+
+        price_min = float(lows.min())
+        price_max = float(highs.max())
         price_range = price_max - price_min
 
         # Create price bins (divide into 20 zones)
         num_bins = 20
-        # Avoid divide by zero when all prices are the same
         if price_range <= 0:
-            bin_size = 1.0
-        else:
-            bin_size = price_range / num_bins
+            # Semua harga sama - tidak ada profil yang bisa dibaca.
+            return {'error': 'Price range is zero'}
+
+        bin_size = price_range / num_bins
 
         # Calculate volume at each price level
         bins = np.linspace(price_min, price_max, num_bins + 1)
         volume_profile = np.zeros(num_bins)
 
-        for i in range(n):
-            idx = min(int((close.iloc[i] - price_min) / bin_size), num_bins - 1)
-            volume_profile[idx] += volume.iloc[i]
+        # Tiap bar dikelompokkan ke level harga "tipikal"-nya (H+L+C)/3 -
+        # volume sebenarnya terjadi di harga itu, bukan cuma di close.
+        # H/L/C diambil dari bar yang sama (N bar terakhir) supaya
+        # rentang harga dan volumenya konsisten.
+        typical = ((highs.to_numpy(dtype=float) +
+                    lows.to_numpy(dtype=float) +
+                    closes.to_numpy(dtype=float)) / 3.0)
+        vols = volumes.fillna(0).to_numpy(dtype=float)
+
+        # digitize + clip: indeksnya selalu sah, tidak pernah negatif.
+        idx = np.clip(np.digitize(typical, bins) - 1, 0, num_bins - 1)
+        np.add.at(volume_profile, idx, vols)
 
         # Find High Volume Nodes (HVN) - strong support/resistance
         avg_volume = np.mean(volume_profile)
@@ -362,6 +388,11 @@ def calculate_volume_profile(high, low, close, volume, lookback=50):
             'price_range': (price_min, price_max)
         }
     except Exception as e:
+        # Jangan diam-diam: calculate_sr_levels membaca 'error' dan
+        # membuang semua zona volume profile kalau ada, jadi kegagalan di
+        # sini berarti fitur TP/SL aware-S/R quietly jadi tidak berfungsi.
+        logger.warning("calculate_volume_profile gagal: %s: %s",
+                       type(e).__name__, e)
         return {'error': str(e)}
 
 
