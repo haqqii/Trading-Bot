@@ -89,24 +89,40 @@ class TestBadgeSpread:
 
 
 class TestTimeTicks:
-    """Sumbu waktu harus di jam bulat, nomor hari saat ganti tanggal."""
+    """Sumbu waktu: langkah bulat sesuai rentang, TradingView-style."""
 
-    def test_tick_di_jam_bulat(self):
+    def test_langkah_bulat_dan_cukup_banyak(self):
         frame = _frame(120)
-        posisi = ChartService._time_ticks(frame)
+        posisi, langkah = ChartService._time_ticks(frame)
         assert posisi
-        jam = [frame.index[i].hour for i in posisi]
-        assert all(j % 6 == 0 for j in jam), f"tick bukan di jam bulat: {jam}"
+        assert langkah in ChartService._LANGKAH_JAM, \
+            f"langkah {langkah} bukan interval bulat"
+        assert 2 <= len(posisi) <= 12, f"tick terlalu banyak/sedikit: {len(posisi)}"
 
-    def test_cukup_banyak_tick(self):
-        """Sekitar 4 tick per hari, seperti TradingView."""
+    def test_chart_harian_labelnya_nomor_hari(self):
+        """Chart 1 jam 5 hari -> tick per hari, labelnya nomor hari."""
         frame = _frame(120)
-        posisi = ChartService._time_ticks(frame)
-        assert len(posisi) >= 8, f"tick terlalu jarang: {len(posisi)}"
+        posisi, langkah = ChartService._time_ticks(frame)
+        assert langkah >= 24, f"langkah {langkah} jam, harusnya harian"
+        labels = ChartService._time_labels(frame, posisi, langkah)
+        assert all(lbl.isdigit() for lbl in labels), labels
+
+    def test_chart_jam_labelnya_jam(self):
+        """Chart 15 menit 2 hari -> tick per jam, labelnya jam + nomor hari."""
+        import pandas as pd
+        n = 2 * 24 * 4
+        idx = pd.date_range('2025-01-01', periods=n, freq='15min')
+        frame = pd.DataFrame({'Close': list(range(n))}, index=idx)
+        posisi, langkah = ChartService._time_ticks(frame)
+        assert langkah < 24, f"langkah {langkah} jam, harusnya di bawah harian"
+        labels = ChartService._time_labels(frame, posisi, langkah)
+        assert any(':' in lbl for lbl in labels), labels
+        assert any(lbl.isdigit() for lbl in labels), \
+            'nomor hari harus muncul saat tanggalnya berganti'
 
     def test_data_kosong_tidak_makes_crash(self):
         frame = _frame(120)
-        posisi = ChartService._time_ticks(frame.iloc[0:0])
+        posisi, _ = ChartService._time_ticks(frame.iloc[0:0])
         assert isinstance(posisi, list)
 
 
@@ -174,10 +190,10 @@ class TestHeaderFormat:
         assert 'RSI 14 SMA 14' in src
         assert 'MACD 12 26 close 9' in src
 
-    def test_ma99_merah_ada(self):
-        """MA99 merah - pasangan MA20 oranye untuk tren jangka panjang."""
+    def test_ma50_merah_ada(self):
+        """MA50 merah - pasangan MA20 oranye untuk tren jangka panjang."""
         import services.chart_service as cs
-        assert cs.MA_LONG_PERIOD == 99
+        assert cs.MA_LONG_PERIOD == 50
         assert cs.THEME['ma_long'] == '#EF5350'
         src = open(cs.__file__, encoding='utf-8').read()
         assert 'MA_LONG_PERIOD' in src

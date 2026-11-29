@@ -718,11 +718,15 @@ Detail yang ditiru:
   (`25, 06:00, 12:00, 18:00, 26, ...`).
 - **Grid** TradingView: garis horizontal tipis, garis vertikal
   putus-putus.
-- **Dua moving average**: MA20 oranye (tren jangka pendek) dan **MA99
-  merah** (tren jangka panjang). MA99 butuh 99 bar riwayat, jadi di
-  chart pendek (mis. 5 hari 1h = 120 bar) garisnya hanya muncul di
-  ~20 bar terakhir - sama seperti di TradingView. Di periode panjang
-  (1 bulan / 3 bulan) garisnya penuh.
+- **Dua moving average**: MA20 oranye (tren jangka pendek) dan **MA50
+  merah** (tren jangka panjang). MA50 butuh 50 bar riwayat, jadi di
+  chart 5 hari 1h (120 bar) garisnya masih muncul di ~70 bar terakhir,
+  dan di chart pendek 2 hari (48 bar 1h) hampir tidak terlihat.
+- **Sumbu waktu** memakai langkah bulat sesuai rentang chart, sama
+  seperti TradingView: chart 15 menit 2 hari -> tick per 6 jam
+  (`28, 04:00, 08:00, ..., 29`), chart 1 jam 5 hari -> tick per hari
+  (`25, 26, 27, 28, 29`). Nomor hari muncul di tick yang hari
+  berubahnya.
 
 Karena chart ini dibaca di layar HP, ukurannya **1080x900 px** (bukan
 800x720) dan garis indikatornya tebal (RSI 1.8, MACD 1.6, BB 1.3) -

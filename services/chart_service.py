@@ -82,8 +82,8 @@ VP_BINS = 48
 VP_VALUE_AREA = 0.70
 
 # Period MA panjang (merah). MA20 (oranye) buat tren jangka pendek,
-# MA99 (merah) buat tren jangka panjang.
-MA_LONG_PERIOD = 99
+# MA50 (merah) buat tren jangka panjang.
+MA_LONG_PERIOD = 50
 
 # Lebar kolom untuk gambar (px). Telegram compressing foto dan zooming di
 # layar HP, jadi gambar harus besar dan teksnya besar - chart 800px
@@ -552,25 +552,32 @@ class ChartService:
         char_px = fontsize * 0.64 * fig.dpi / 72.0
         return float(char_px / ax_w_px)
 
-    @staticmethod
-    def _time_ticks(df: pd.DataFrame, max_ticks: int = 20):
-        """Posisi tick waktu di jam-jam bulat (TradingView juga begitu).
+    # Langkah waktu yang TradingView pakai untuk tick sumbu. Dipilih
+    # berdasarkan rentang chart, jadi chart 15 menit 2 hari -> tick per
+    # 6 jam, chart 1 jam 5 hari -> tick per hari.
+    _LANGKAH_JAM = (0.25, 0.5, 1, 2, 3, 4, 6, 12, 24, 48, 72, 168, 336)
 
-        Tick diambil dari bar yang jamnya kelipatan langkah (6 jam, 3
-        jam, dst) - bukan setiap N bar - supaya labelnya tidak semuanya
-        jam yang sama. Kira-kira 4 tick per hari, seperti di TradingView.
+    @classmethod
+    def _time_ticks(cls, df: pd.DataFrame, max_ticks: int = 8):
+        """Posisi tick waktu di interval 'bulat' (TradingView juga begitu).
+
+        Tick diambil dari bar yang waktunya kelipatan langkah - langkahnya
+        dipilih dari rentang chart, jadi:
+        - chart 15 menit 2 hari  -> tick per 6 jam (12:00, 18:00, 26, ...)
+        - chart 1 jam 5 hari     -> tick per hari (23, 24, 25, ...)
         """
         idx = df.index
         try:
             jam_total = (idx[-1] - idx[0]).total_seconds() / 3600.0
         except Exception:
             jam_total = 24.0
-        if jam_total > 24:
-            langkah = 6
-        elif jam_total > 6:
-            langkah = 3
-        else:
-            langkah = 1
+
+        target = jam_total / max_ticks
+        langkah: float = float(cls._LANGKAH_JAM[-1])
+        for kandidat in cls._LANGKAH_JAM:
+            if kandidat >= target:
+                langkah = float(kandidat)
+                break
 
         posisi = []
         for i, stamp in enumerate(idx):
@@ -578,31 +585,38 @@ class ChartService:
                 jam = stamp.hour + stamp.minute / 60.0
             except Exception:
                 continue
-            # Geser 6 jam supaya tick jatuh di 06:00 / 18:00 - bukan
-            # 00:00 / 12:00. Label 00:00 bikin agak aneh, TradingView
-            # juga menghindari tengah malam.
-            if abs((jam + 6) % langkah) < 1e-9:
+            if abs((jam % langkah)) < 1e-9:
                 posisi.append(i)
         if not posisi:
             langkah_bar = max(1, len(idx) // max_ticks)
             posisi = list(range(0, len(idx), langkah_bar))
-        elif len(posisi) > max_ticks:
-            # Perbesar langkah jam sampai ticknya tidak terlalu banyak.
-            # Dilompat tidak dipakai - tick yang dilewati bisa jatuh
-            # semua di jam yang sama, jadi labelnya jadi repetitif.
-            for langkah_baru in (24, 12, 8, 6, 4, 3, 2):
-                if langkah_baru <= langkah:
-                    continue
-                calon = [i for i, stamp in enumerate(idx)
-                         if abs((stamp.hour + stamp.minute / 60.0 + 6)
-                                % langkah_baru) < 1e-9]
-                if len(calon) <= max_ticks:
-                    posisi = calon
-                    break
-            else:
-                langkah_bar = max(1, len(idx) // max_ticks)
-                posisi = list(range(0, len(idx), langkah_bar))
-        return posisi
+        return posisi, langkah
+
+    @staticmethod
+    def _time_labels(df: pd.DataFrame, posisi, langkah_jam: float):
+        """Label sumbu waktu.
+
+        Kalau langkahnya harian atau lebih, labelnya nomor hari. Kalau
+        jam, labelnya jam - dan nomor hari muncul di tick yang hari
+        berubah (TradingView juga begitu).
+        """
+        labels = []
+        last_day = None
+        for i in posisi:
+            try:
+                stamp = df.index[i]
+                day = stamp.strftime('%d')
+                if langkah_jam >= 24:
+                    labels.append(day)
+                    last_day = day
+                elif last_day is None or day != last_day:
+                    labels.append(day)
+                    last_day = day
+                else:
+                    labels.append(stamp.strftime('%H:%M'))
+            except Exception:
+                labels.append(str(i))
+        return labels
 
     @classmethod
     def _draw_price_scale(cls, ax, lo: float, hi: float, dec: int,
@@ -970,22 +984,10 @@ class ChartService:
 
             # Sumbu waktu: jam, dan nomor hari kalau tanggalnya berganti -
             # gaya TradingView (12:00, 18:00, 26, 06:00, ...).
-            positions = self._time_ticks(df)
-            labels = []
-            last_day = None
-            for i in positions:
-                try:
-                    stamp = df.index[i]
-                    day = stamp.strftime('%d')
-                    if last_day is None or day != last_day:
-                        labels.append(day)
-                        last_day = day
-                    else:
-                        labels.append(stamp.strftime('%H:%M'))
-                except Exception:
-                    labels.append(str(i))
+            positions, langkah_jam = self._time_ticks(df)
+            labels = self._time_labels(df, positions, langkah_jam)
             ax_macd.set_xticks(positions)
-            ax_macd.set_xticklabels(labels, fontsize=8, color=THEME['muted'])
+            ax_macd.set_xticklabels(labels, fontsize=10, color=THEME['muted'])
             ax_macd.set_xlim(-0.5, n - 0.5)
             ax_rsi.set_xlim(-0.5, n - 0.5)
 
