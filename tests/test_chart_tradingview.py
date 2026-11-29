@@ -288,13 +288,33 @@ class TestHeaderFormat:
         assert 'indicative_fg' in cs.THEME
 
     def test_garis_indikator_tebal(self):
-        """Garis RSI/MACD/BB harus tebal - di HP garis tipis hilang."""
+        """Garis RSI/MACD di panel terpisah harus tebal.
+
+        Panel RSI dan MACD cuma berisi satu garis - kalau tipis, di HP
+        tidak kelihatan sama sekali.
+        """
         import services.chart_service as cs
         src = open(cs.__file__, encoding='utf-8').read()
-        # Garis RSI 1.8, MACD 1.6, BB 1.3 - semua di atas 1.0.
-        assert "linewidth=1.8" in src
-        assert "linewidth=1.6" in src
-        assert "linewidth=1.3" in src
+        assert "linewidth=1.8" in src, "garis RSI harus tebal"
+        assert "linewidth=1.6" in src, "garis MACD harus tebal"
+
+    def test_garis_panel_harga_tipis(self):
+        """Garis overlay di panel harga harus TIPIS.
+
+        Panel harga penuh candle - kalau garis BB/MA tebel, garisnya yang
+        mendominasi dan candle-nya hilang di baliknya.
+        """
+        import re
+
+        import services.chart_service as cs
+        src = open(cs.__file__, encoding='utf-8').read()
+        # Ambil linewidth yang dipakai di panel harga (bb, ma, ma_long,
+        # poc, garis harga terakhir).
+        for pola in (r"ax_price\.plot\(.*?linewidth=([\d.]+)",
+                     r"ax_price\.axhline\(.*?linewidth=([\d.]+)"):
+            for nilai in re.findall(pola, src, re.S):
+                assert float(nilai) <= 1.15, (
+                    f"garis panel harga terlalu tebal: {nilai}")
 
     def test_vpvr_lebih_banyak_level(self):
         """Volume profile dibikin lebih halus dari 24 level TradingView.

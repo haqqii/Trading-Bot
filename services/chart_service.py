@@ -443,12 +443,12 @@ class ChartService:
         lows = df['Low'].to_numpy(dtype=float)
         colors = np.where(closes >= opens, THEME['up'], THEME['down'])
 
-        ax.vlines(x, lows, highs, color=colors, linewidth=1.0)
+        ax.vlines(x, lows, highs, color=colors, linewidth=0.9)
         height = np.abs(closes - opens)
         bottom = np.minimum(opens, closes)
         # Body candle yang tinggi banget (gap kecil) tetap harus kelihatan.
         ax.bar(x, np.maximum(height, 0.0), bottom=bottom, color=colors,
-               width=0.66, edgecolor=colors, linewidth=0.5)
+               width=0.62, edgecolor=colors, linewidth=0.4)
         return x
 
     @classmethod
@@ -1002,27 +1002,29 @@ class ChartService:
             ax_price.set_ylim(lo - pad, hi + pad)
 
             if 'bb' in indicators:
-                # Garis band tebal + garis tengah putus-putus, seperti
-                # TradingView - di HP garis tipis jadi tak terlihat.
-                ax_price.plot(x, bb['upper'], color=THEME['bb'], linewidth=1.3)
+                # Garis band tipis + garis tengah putus-putus, seperti
+                # TradingView. Dulu tebal (1,3) - di panel harga yang
+                # penuh candle, garisnya jadi mendominasi dan candle-nya
+                # hilang di baliknya.
+                ax_price.plot(x, bb['upper'], color=THEME['bb'], linewidth=0.9)
                 ax_price.plot(x, bb['middle'], color=THEME['bb'],
-                              linewidth=1.0, linestyle=':', alpha=0.85)
-                ax_price.plot(x, bb['lower'], color=THEME['bb'], linewidth=1.3)
+                              linewidth=0.8, linestyle=':', alpha=0.85)
+                ax_price.plot(x, bb['lower'], color=THEME['bb'], linewidth=0.9)
                 ax_price.fill_between(x, bb['lower'], bb['upper'],
-                                      color=THEME['bb_fill'], alpha=0.10)
+                                      color=THEME['bb_fill'], alpha=0.08)
 
             if 'ma' in indicators:
-                ax_price.plot(x, ma, color=THEME['ma'], linewidth=1.7)
+                ax_price.plot(x, ma, color=THEME['ma'], linewidth=1.1)
                 if ma_long.notna().any():
                     ax_price.plot(x, ma_long, color=THEME['ma_long'],
-                                  linewidth=1.5)
+                                  linewidth=1.0)
 
             # Garis POC + area value, digambar di panel harga
             if vp:
                 ax_price.axhline(y=vp['poc'], color=THEME['vp_poc'],
-                                 linewidth=1.1, linestyle='--', alpha=0.9)
+                                 linewidth=0.9, linestyle='--', alpha=0.9)
                 ax_price.axhspan(vp['va_low'], vp['va_high'],
-                                 color=THEME['vp_poc'], alpha=0.06,
+                                 color=THEME['vp_poc'], alpha=0.05,
                                  linewidth=0)
 
             self._style_axis(ax_price, right_axis=False)
@@ -1043,7 +1045,7 @@ class ChartService:
             # Garis harga terakhir (merah solid) - TradingView selalu
             # menggambar garis ini.
             ax_price.axhline(y=last_close, color=THEME['badge_last'],
-                             linewidth=1.4, zorder=4)
+                             linewidth=1.0, zorder=4)
 
             # Badge skala harga: level indikator diberi warna, harga
             # terakhir merah, close sebelumnya abu-abu.

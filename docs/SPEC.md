@@ -736,9 +736,13 @@ Detail yang ditiru:
   berubahnya.
 
 Karena chart ini dibaca di layar HP, ukurannya **1080x900 px** (bukan
-800x720) dan garis indikatornya tebal (RSI 1.8, MACD 1.6, BB 1.3) -
-di ukuran kecil garis tipisnya hilang sama sekali. Panel RSI dan MACD
-juga diberi ruang lebih supaya nilai dan bentuknya kebaca.
+800x720). Tebal tipisnya garis **beda antara panel**:
+
+- **Panel RSI dan MACD**: garisnya **tebal** (RSI 1.8, MACD 1.6) - panel
+  itu cuma berisi satu garis, kalau tipis tidak kelihatan sama sekali.
+- **Panel harga**: garis overlaynya **tipis** (BB 0.9, MA20 1.1, MA50 1.0,
+  garis POC 0.9, garis harga terakhir 1.0) - panel harga penuh candle,
+  kalau garisnya tebel candle-nya hilang di baliknya.
 
 Indikator dihitung dengan fungsi yang **sama** dengan mesin sinyal
 (`utils/indicators.py`), jadi angka di chart sama dengan yang dipakai
