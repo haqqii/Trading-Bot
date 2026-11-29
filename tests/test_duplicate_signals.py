@@ -182,6 +182,12 @@ def crypto_scan(monkeypatch):
                                            use_cache=True):
             return {}
 
+        def refresh_price_reference(self, priority=False):
+            # Dipanggil fire-and-forget tiap siklus scan (lihat
+            # fetch_crypto_prices). Tanpa method ini, yang jalan hanya
+            # warning - tapi test jadi tidak menguji jalur aslinya.
+            return True
+
     class FakeSignalService:
         def generate_crypto_signal(self, d):
             return fake_crypto_signal(state['signal'], d['price'])
@@ -525,6 +531,34 @@ class TestScanInterval:
         assert tf_scan_due('1440', last, 1000.0 + 3600) is False
         assert tf_scan_due('1440', last, 1000.0 + 14400) is True
 
+    def test_yang_belum_pernah_discalan_boleh(self):
+        """TF yang belum ada di history selalu boleh discan."""
+        from handlers.scheduler._common import tf_scan_due
+
+        assert tf_scan_due('1440', {}, 0.0) is True
+        assert tf_scan_due('1440', {'1440': None}, 0.0) is True
+
+    def test_nol_bukan_lama_terhadap_jam_monotonic(self):
+        """0.0 bukan "sudah lama lalu" - jamnya relatif terhadap boot.
+
+        time.monotonic() mengembalikan waktu sejak boot, jadi di mesin
+        yang baru menyala nilainya masih kecil. Kalau riwayat scan
+        diisi 0.0, tf_scan_due menghitung (now - 0.0) - yaitu uptime
+        mesin - dan membandingkannya dengan interval. Di runner CI yang
+        baru di-provision (uptime < 1 jam) hasilnya "belum waktunya",
+        jadi scan dilewati padahal maksudnya memaksa scan.
+
+        Ini yang bikin test scan interval gagal di CI tapi lolos di
+        laptop yang sudah menyala berhari-hari.
+        """
+        from handlers.scheduler._common import tf_scan_due
+
+        # Mesin baru menyala: jam monotonic masih di bawah interval 1 jam.
+        jam_baru = 120.0
+        assert tf_scan_due('240', {'240': 0.0}, jam_baru) is False
+        # Setelah uptime lewat interval, bar boleh discan.
+        assert tf_scan_due('240', {'240': 0.0}, 3600.0) is True
+
     def test_second_crypto_scan_skipped_within_interval(self, crypto_scan):
         """Scan kedua dalam interval yang sama dilewati - tidak ada pesan."""
         from handlers.scheduler import jobs_crypto
@@ -539,6 +573,8 @@ class TestScanInterval:
 
     def test_scan_runs_again_after_interval(self, crypto_scan):
         """Setelah interval lewat, scan jalan lagi."""
+        import time
+
         from handlers.scheduler import jobs_crypto
 
         first = FakeApp()
@@ -546,14 +582,25 @@ class TestScanInterval:
         assert len(first.bot.sent) == 1
 
         # Majukan waktu scan terakhir supaya interval sudah lewat.
-        jobs_crypto._last_scan_by_tf['240'] = 0.0
+        #
+        # PENTING: pakai time.monotonic(), bukan 0.0. tf_scan_due
+        # membandingkan (now - last) dengan interval, dan time.monotonic()
+        # itu relatif terhadap WAKTU BOOT - jadi 0.0 bukan "zaman dulu",
+        # tapi "waktu boot". Di mesin yang baru menyala (uptime < 1 jam,
+        # misalnya runner CI yang baru di-provision), selisihnya masih
+        # kecil dan scan jadi DILEWATI - test gagal tanpa alasan yang
+        # sebenarnya.
+        jobs_crypto._last_scan_by_tf['240'] = time.monotonic() - 7200
+        lama = jobs_crypto._last_scan_by_tf['240']
 
         second = FakeApp()
         asyncio.run(jobs_crypto.check_crypto_signals(second))
         # Sinyal tetap tidak dikirim ulang (filter duplikat), tapi scan
         # jalan - ini yang dicek: tidak ada error dan state diperbarui.
         assert len(second.bot.sent) == 0
-        assert jobs_crypto._last_scan_by_tf['240'] > 0.0
+        # Timestamp harus diperbarui, bukan "nilai > 0" - uptime mesin
+        # bisa saja sangat kecil dan itu tidak membuktikan apa pun.
+        assert jobs_crypto._last_scan_by_tf['240'] != lama
 
     def test_followup_scan_forces_scan(self, crypto_scan):
         """Scan paksa (follow-up setelah TP3) menembus gate interval."""

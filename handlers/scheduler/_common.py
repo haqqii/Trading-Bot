@@ -93,6 +93,14 @@ def tf_scan_due(tf_key: str, last_scans: dict[str, float],
 
     `last_scans` = pemetaan tf_key -> waktu scan terakhir (monotonic).
     TF yang belum pernah discan selalu boleh.
+
+    CATATAN: `now_ts` dan isi `last_scans` harus dari clock yang sama
+    (time.monotonic). Nilai 0.0 bukan "zaman dulu" - time.monotonic()
+    relatif terhadap WAKTU BOOT, jadi di mesin yang baru menyala
+    nilainya masih kecil. Kalau 0.0 dipakai sebagai "paksa scan",
+    hasilnya (now - 0.0) = uptime mesin, dan di mesin yang baru
+    menyala scan bisa saja dianggap belum waktunya. Untuk memaksa scan,
+    pakai nilai monotonic yang sudah tua (mis. now - 7200), bukan 0.0.
     """
     last = last_scans.get(str(tf_key))
     if last is None:
