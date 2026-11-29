@@ -41,6 +41,11 @@ FEATURES: Dict[str, bool] = {
     # tetap ada; nyalakan lagi di sini kalau mau diukur ulang.
     'regime_gate': False,   # ADX menentukan aturan yang dipakai (trend/range)
     'exit_mgmt': True,      # SL bergerak: breakeven setelah TP1, trailing setelah TP2
+    # Trailing stop setelah TP2 bisa dimatikan: SL tetap terkunci di harga
+    # entry (profit aman) tapi winner yang masih jalan tidak dipotong.
+    # Default masih True (= perilaku sekarang) sampai ada cukup bukti
+    # dari pengukuran multi-jendela - lihat docs/SPEC.md 3.1.1.
+    'exit_trailing': True,
 }
 
 # Batas ATR% untuk gate volatilitas ekstrem (ATR / harga * 100).
@@ -140,8 +145,12 @@ def _apply_sr_to_tpsl(tpsl: Dict[str, Optional[float]], signal: str, price: floa
         if resistance is not None and price < resistance:
             tp_cap = resistance * (1 - TPSR_BUFFER)
             if tpsl['tp1'] is not None and tpsl['tp1'] < tp_cap:
-                tpsl['tp2'] = min(tpsl['tp2'], tp_cap)
-                tpsl['tp3'] = min(tpsl['tp3'], tp_cap)
+                # tp2/tp3 bisa None (mis. sinyal tanpa TP) - bandingkan
+                # hanya yang ada, jangan sampai min() dapat None.
+                if tpsl['tp2'] is not None:
+                    tpsl['tp2'] = min(tpsl['tp2'], tp_cap)
+                if tpsl['tp3'] is not None:
+                    tpsl['tp3'] = min(tpsl['tp3'], tp_cap)
         sl_dist = price - (tpsl['sl'] or price)
         if support is not None and price > support:
             dist = price - support
@@ -151,8 +160,10 @@ def _apply_sr_to_tpsl(tpsl: Dict[str, Optional[float]], signal: str, price: floa
         if support is not None and price > support:
             tp_floor = support * (1 + TPSR_BUFFER)
             if tpsl['tp1'] is not None and tpsl['tp1'] > tp_floor:
-                tpsl['tp2'] = max(tpsl['tp2'], tp_floor)
-                tpsl['tp3'] = max(tpsl['tp3'], tp_floor)
+                if tpsl['tp2'] is not None:
+                    tpsl['tp2'] = max(tpsl['tp2'], tp_floor)
+                if tpsl['tp3'] is not None:
+                    tpsl['tp3'] = max(tpsl['tp3'], tp_floor)
         sl_dist = (tpsl['sl'] or price) - price
         if resistance is not None and resistance > price:
             dist = resistance - price

@@ -68,18 +68,24 @@ def trailing_sl(price: Any, atr: Any, entry: Any, direction: str = 'LONG',
     dist = max(atr * max(mult, 0.0), 0.0)
 
     if _is_short(direction):
-        return min(price + dist, floor)
-    return max(price - dist, floor)
+        return float(min(price + dist, floor))
+    return float(max(price - dist, floor))
 
 
 def update_sl(current_sl: Any, entry: Any, direction: str,
               tp_hit: Optional[Dict[str, Any]], price: Any, atr: Any,
-              tp1: Any = None, mult: float = TRAILING_ATR_MULT) -> float:
+              tp1: Any = None, mult: float = TRAILING_ATR_MULT,
+              trailing: bool = True) -> float:
     """Level SL baru berdasarkan TP mana saja yang sudah kena.
 
     `current_sl` jadi lantai: hasilnya tidak pernah lebih buruk dari SL
     yang sekarang, sehingga SL yang sudah digeser ke breakeven/trailing
     tidak turun lagi saat harga berbalik.
+
+    `trailing=False` mematikan trailing stop setelah TP2: SL-nya tetap
+    terkunci di harga entry (profit aman) tapi tidak pernah mengikuti
+    harga, jadi winner yang masih jalan tidak dipotong. Lihat
+    docs/SPEC.md 3.1.1 untuk hasil pengukurannya.
     """
     current = _num(current_sl)
     hit = tp_hit or {}
@@ -88,7 +94,7 @@ def update_sl(current_sl: Any, entry: Any, direction: str,
         return current
 
     entry = _num(entry)
-    if hit.get('tp2'):
+    if hit.get('tp2') and trailing:
         # ATR 0/NaN = trailing tidak bisa dihitung. SL dibiarkan di
         # level sekarang; kalau bukan, trailing jatuh ke harga pasar
         # dan posisi langsung tertutup di siklus itu juga.
@@ -105,25 +111,30 @@ def update_sl(current_sl: Any, entry: Any, direction: str,
 
 def effective_sl(base_sl: Any, entry: Any, direction: str,
                  tp_hit: Optional[Dict[str, Any]], price: Any, atr: Any,
-                 tp1: Any = None, mult: float = TRAILING_ATR_MULT) -> float:
+                 tp1: Any = None, mult: float = TRAILING_ATR_MULT,
+                 trailing: bool = True) -> float:
     """SL efektif untuk dipakai saat mengecek apakah SL kena.
 
     `base_sl` = SL hasil hitung ulang (ATR + S/R) pada siklus ini.
     Kalau belum ada TP yang kena, hasilnya sama persis dengan `base_sl`.
     """
     return update_sl(base_sl, entry, direction, tp_hit, price, atr,
-                     tp1=tp1, mult=mult)
+                     tp1=tp1, mult=mult, trailing=trailing)
 
 
-def exit_outcome(tp_hit: Optional[Dict[str, Any]]) -> str:
+def exit_outcome(tp_hit: Optional[Dict[str, Any]],
+                 trailing: bool = True) -> str:
     """Jenis exit kalau SL yang aktif kena.
 
     - 'trailing'  : TP2 sudah kena, SL yang aktif = trailing stop (profit).
     - 'beakeven'  : TP1 sudah kena, SL yang aktif = harga entry.
     - 'sl'        : belum ada TP yang kena, SL yang aktif = SL asli.
+
+    Kalau trailing dimatikan, TP2 yang kena tidak mengubah SL dari
+    breakeven - jadi hasilnya tetap 'beakeven', bukan 'trailing'.
     """
     hit = tp_hit or {}
-    if hit.get('tp2'):
+    if hit.get('tp2') and trailing:
         return 'trailing'
     if hit.get('tp1'):
         return 'beakeven'

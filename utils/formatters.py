@@ -462,7 +462,8 @@ def format_unified_crypto_notification(
     change_pct: float = 0,
     profit_loss: float = 0,
     usd_idr_rate: float = 16000,
-    exit_note: str = ''
+    exit_note: str = '',
+    trailing: bool = True
 ) -> str:
     """
     Build rich unified notification message for crypto.
@@ -542,8 +543,10 @@ def format_unified_crypto_notification(
         sl_display = entry
         sl_label = "*(BE)*"
     elif notif_type == 'TP2':
-        sl_display = tp1
-        sl_label = "*(TP1)*"
+        # Trailing nyala -> SL bergerak di level TP1 (lantai trailing).
+        # Trailing mati -> SL tetap terkunci di harga entry.
+        sl_display = tp1 if trailing else entry
+        sl_label = "*(TP1)*" if trailing else "*(BE)*"
 
     # Pesan exit (SL / breakeven / trailing) menampilkan P/L yang benar-benar
     # terjadi, bukan rentang rencana SL->TP3. Setelah posisi tutup, angka
@@ -773,7 +776,8 @@ def format_unified_stock_notification(
     entry_low: float = 0,
     entry_high: float = 0,
     exit_note: str = '',
-    direction: str = ''
+    direction: str = '',
+    trailing: bool = True
 ) -> str:
     """
     Build rich unified notification for stock signals.
@@ -935,11 +939,13 @@ def format_unified_stock_notification(
         sl_display = entry
         sl_label = "*(BE)*"
     elif notif_type == 'TP2':
-        sl_display = tp1
-        sl_label = "*(TP1)*"
+        # Trailing nyala -> SL bergerak di level TP1 (lantai trailing).
+        # Trailing mati -> SL tetap terkunci di harga entry.
+        sl_display = tp1 if trailing else entry
+        sl_label = "*(TP1)*" if trailing else "*(BE)*"
     if is_short:
         # Sinyal jual: level SL bukan stop yang dipantau bot, tapi harga
-        # yang membatalkan-areusannya ("kalau naik ke sini, jangan jual").
+        # yang membatalkan aturan-aturannya ("kalau naik ke sini, jangan jual").
         lines.append(f"🛑 Batal kalau harga naik: Rp {sl_display:,.0f} {sl_label}")
     else:
         lines.append(f"🛡️ SL: Rp {sl_display:,.0f} {sl_label}")

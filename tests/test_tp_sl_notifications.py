@@ -192,6 +192,96 @@ class TestTpNotificationDelivery:
         assert any('TP3' in text for _, text in app.bot.sent)
 
 
+class TestTrailingNoteHonesty:
+    """Notifikasi harus jujur soal SL yang sebenarnya aktif.
+
+    Kalau trailing stop dimatikan (FEATURES['exit_trailing'] = False),
+    SL setelah TP2 tetap di harga entry - bukan SL bergerak. Pesan yang
+    bilang "SL sekarang trailing" jadi berbohong.
+    """
+
+    @staticmethod
+    def _tp2_text(crypto_loop, monkeypatch, trailing):
+        from handlers.scheduler import jobs_crypto
+        from services.signal_service import FEATURES
+
+        monkeypatch.setitem(FEATURES, 'exit_trailing', trailing)
+        crypto_loop['signals'] = {'CRYPTO_BTC-USD_1': make_signal()}
+        crypto_loop['price'] = 104.0  # TP1 (102) dan TP2 (104) kena
+
+        app = FakeApp()
+        asyncio.run(jobs_crypto.check_crypto_tp_sl(app))
+        # Filter pakai header, bukan 'TP2' biasa: pesan TP1 juga memuat
+        # baris "TP2: $104.00" di price ladder-nya.
+        tp2 = [text for _, text in app.bot.sent if 'TP2 TERKUNCI' in text]
+        assert tp2, f"pesan TP2 tidak terkirim, yang terkirim: {app.bot.sent}"
+        return tp2[0]
+
+    def test_trailing_aktif_bilang_sl_trailing(self, crypto_loop, monkeypatch):
+        text = self._tp2_text(crypto_loop, monkeypatch, True)
+        assert 'SL sekarang trailing' in text
+
+    def test_trailing_mati_tidak_bilang_sl_trailing(self, crypto_loop, monkeypatch):
+        text = self._tp2_text(crypto_loop, monkeypatch, False)
+        assert 'SL sekarang trailing' not in text
+        assert 'trailing stop dimatikan' in text
+
+    def test_level_sl_di_pesan_tp2_ikut_trailing(self, crypto_loop, monkeypatch):
+        """Level SL yang ditampilkan harus SL yang benar-benar aktif.
+
+        Trailing nyala -> SL di level TP1 (lantai trailing).
+        Trailing mati -> SL terkunci di entry.
+        """
+        aktif = self._tp2_text(crypto_loop, monkeypatch, True)
+        mati = self._tp2_text(crypto_loop, monkeypatch, False)
+
+        assert '*(TP1)*' in aktif
+        assert '*(BE)*' not in aktif
+        assert '*(BE)*' in mati
+        assert '*(TP1)*' not in mati
+
+
+class TestLiveTrailingWiring:
+    """Live code harus meneruskan flag trailing yang sama ke exit_manager.
+
+    Kalau live pakai trailing=True tapi harness pakai trailing=False,
+    hasil ukur di SPEC tidak berlaku untuk bot yang jalan.
+    """
+
+    @staticmethod
+    def _catat(crypto_loop, monkeypatch, trailing):
+        from handlers.scheduler import jobs_crypto
+        from services.signal_service import FEATURES
+
+        monkeypatch.setitem(FEATURES, 'exit_trailing', trailing)
+        panggil = []
+        asli = jobs_crypto.exit_manager.update_sl
+
+        def pembungkus(*args, **kwargs):
+            panggil.append(kwargs)
+            return asli(*args, **kwargs)
+
+        monkeypatch.setattr(jobs_crypto.exit_manager, 'update_sl', pembungkus)
+        crypto_loop['signals'] = {
+            'CRYPTO_BTC-USD_1': make_signal(
+                tp_hit={'tp1': True, 'tp2': False, 'tp3': False}),
+        }
+        crypto_loop['price'] = 103.0
+
+        asyncio.run(jobs_crypto.check_crypto_tp_sl(FakeApp()))
+        return panggil
+
+    def test_flag_diteruskan_ke_update_sl(self, crypto_loop, monkeypatch):
+        panggil = self._catat(crypto_loop, monkeypatch, False)
+        assert panggil, 'update_sl tidak dipanggil - SL tidak pernah digeser'
+        assert panggil[0].get('trailing') is False
+
+    def test_default_meneruskan_trailing_nyala(self, crypto_loop, monkeypatch):
+        panggil = self._catat(crypto_loop, monkeypatch, True)
+        assert panggil, 'update_sl tidak dipanggil - SL tidak pernah digeser'
+        assert panggil[0].get('trailing') is True
+
+
 class TestShortDirection:
     """Sinyal SHORT harus tetap SHORT setelah dipulihkan dari DB."""
 
