@@ -8,7 +8,7 @@ import logging
 import requests
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Tuple, Union
 from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
@@ -114,7 +114,10 @@ class NewsService:
 
         try:
             url = "https://newsapi.org/v2/everything"
-            params = {
+            # Anotasi eksplisit: tanpa ini mypy menyimpulkan dict[str, object]
+            # (nilai str dan int dicampur) dan membawanya ke tipe params
+            # requests yang lebih ketat.
+            params: Dict[str, Union[str, int]] = {
                 'q': query,
                 'apiKey': NEWS_API_KEY,
                 'language': 'en',

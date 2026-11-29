@@ -241,7 +241,11 @@ class StockService:
                 symbol = f"IDX:{ticker}"
                 url = "https://scanner.tradingview.com/indonesia/scan"
 
-                payload = {
+                # Anotasi eksplisit: isinya JSON bersarang (list of dict,
+                # list of str, list of int), jadi tanpa ini mypy
+                # menyimpulkan dict[str, object] - bukan tipe json= yang
+                # diminta stub requests.
+                payload: Dict[str, Any] = {
                     'filter': [{'left': 'ticker', 'operation': 'equal', 'right': symbol}],
                     'columns': ['name', 'close', 'change', 'volume', 'RSI', 'SMA20', 'SMA50'],
                     'range': [0, 1]

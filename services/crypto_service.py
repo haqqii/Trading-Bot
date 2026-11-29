@@ -523,7 +523,10 @@ class CryptoService:
 
         try:
             url = "https://api.coingecko.com/api/v3/coins/markets"
-            params = {
+            # Anotasi eksplisit: nilai str dan int dicampur, jadi tanpa ini
+            # mypy menyimpulkan dict[str, object] - bukan tipe params yang
+            # diminta stub requests.
+            params: dict[str, str | int] = {
                 'vs_currency': 'usd',
                 'order': 'market_cap_desc',
                 'per_page': 250,
@@ -1526,16 +1529,17 @@ class CryptoService:
                     else:
                         _coingecko_limiter.wait_if_needed()
 
+                    params: dict[str, str | int] = {
+                        'vs_currency': 'usd',
+                        'ids': ','.join(coin_id for _, coin_id in chunk),
+                        'sparkline': 'true',
+                        'price_change_percentage': '24h',
+                        'per_page': 250,
+                        'page': 1,
+                    }
                     resp = _cg_session.get(
                         'https://api.coingecko.com/api/v3/coins/markets',
-                        params={
-                            'vs_currency': 'usd',
-                            'ids': ','.join(coin_id for _, coin_id in chunk),
-                            'sparkline': 'true',
-                            'price_change_percentage': '24h',
-                            'per_page': 250,
-                            'page': 1,
-                        },
+                        params=params,
                         timeout=25,
                     )
 

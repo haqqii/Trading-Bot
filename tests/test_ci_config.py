@@ -201,3 +201,19 @@ class TestRequirements:
             content = f.read().lower()
         assert 'pytest-timeout' in content, \
             "pytest-timeout dipakai di CI tapi tidak ada di requirements-test.txt"
+
+    def test_requirements_test_memakai_stub_requests(self):
+        """Stub types requests harus ada, supaya mypy sama di mana saja.
+
+        Tanpa stub, mypy hanya bisa cek kode yang menyentuh requests kalau
+        requests yang terpasang punya py.typed. Di laptop dev versinya bisa
+        lebih lama dan tidak punya anotasi - sehingga error yang sama lolos
+        lokal tapi merah di CI (persis yang terjadi di mypy: 4 error
+        arg-type di news/stock/crypto service).
+        """
+        path = os.path.join(REPO_ROOT, 'requirements-test.txt')
+        with open(path, encoding='utf-8') as f:
+            content = f.read().lower()
+        assert 'types-requests' in content, \
+            "types-requests harus ada di requirements-test.txt supaya " \
+            "pemeriksaan tipe requests tidak bergantung versi requests"
