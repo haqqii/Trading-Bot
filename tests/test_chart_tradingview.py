@@ -1,0 +1,175 @@
+"""Chart harus mengikuti tampilan "Advanced Chart" TradingView.
+
+Referensi visual: widget advanced chart TradingView - header 4 baris
+(OHLC / Bollinger Band / VPVR), volume profile sebagai overlay di kanan
+panel harga, badge berwarna di sumbu harga, panel RSI dan MACD dengan
+badge nilai di kanan.
+
+Yang dikunci di sini supaya refunding tidak diam-diam mengubahnya lagi:
+- format header persis TradingView
+- volume profile punya pemisahan volume naik / turun
+- badge yang tumpang tindih disorhkan (supaya close terakhir dan close
+  sebelumnya tetap terbaca dua-duanya)
+- sumbu waktu pakai jam bulat, nomor hari saat tanggalnya berganti
+"""
+import os
+import sys
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from services.chart_service import (ChartService, THEME, _volume_profile,
+                                    _fmt_volume, _fmt_signed)
+
+
+def _frame(n=120, seed=5):
+    """Frame OHLC dengan bar naik DAN turun (dibutuhkan untuk split
+    volume profile up/down)."""
+    rng = np.random.default_rng(seed)
+    close = 100 + np.cumsum(rng.normal(0, 0.4, n))
+    # Open di atas atau di bawah close secara acak, jadi ada bar naik
+    # dan bar turun.
+    arah = rng.choice([-1.0, 1.0], size=n)
+    open_ = close - arah * 0.1
+    return pd.DataFrame({
+        'Open': open_,
+        'High': np.maximum(open_, close) + 0.5,
+        'Low': np.minimum(open_, close) - 0.5,
+        'Close': close,
+        'Volume': rng.integers(1000, 9000, n).astype(float),
+    }, index=pd.date_range('2025-01-01', periods=n, freq='1h'))
+
+
+class TestVolumeProfileUpDown:
+    """Volume profile harus memisahkan bar naik dan bar turun."""
+
+    def test_punya_volume_naik_dan_turun(self):
+        vp = _volume_profile(_frame())
+        assert vp is not None
+        assert 'vol_up' in vp and 'vol_down' in vp
+        assert len(vp['vol_up']) == len(vp['centers'])
+
+    def test_naik_plus_turun_sama_dengan_total(self):
+        vp = _volume_profile(_frame())
+        assert vp is not None
+        total_naik_turun = float(vp['vol_up'].sum() + vp['vol_down'].sum())
+        assert abs(total_naik_turun - vp['total']) < 1e-6
+
+    def test_bar_naik_dan_turun_tidak_kosong(self):
+        """Data harus punya bar naik DAN bar turun - kalau tidak, split
+        up/down di chart jadi tidak ada gunanya."""
+        vp = _volume_profile(_frame())
+        assert vp is not None
+        assert vp['vol_up'].sum() > 0
+        assert vp['vol_down'].sum() > 0
+
+
+class TestBadgeSpread:
+    """Badge yang tumpang tindih harus disorhkan."""
+
+    def test_badge_berdekatan_dipisah(self):
+        items = [(10.0, 'merah'), (10.01, 'abu'), (50.0, 'biru')]
+        hasil = ChartService._spread(items, 0.0, 100.0)
+        posisi = [h[2] for h in hasil]
+        assert len(posisi) == len(set(posisi)), "badge harus di posisi berbeda"
+        # Jarak minimal antar badge = min_gap (0,05 dari rentang 0-100).
+        urut = sorted(posisi)
+        for a, b in zip(urut, urut[1:]):
+            assert b - a >= 5.0 - 1e-9
+
+    def test_badge_jauh_tidak_bergeser(self):
+        """Badge yang tidak bertabrakan tetap di harga aslinya."""
+        items = [(10.0, 'merah'), (90.0, 'biru')]
+        hasil = ChartService._spread(items, 0.0, 100.0)
+        for nilai, _warna, posisi in hasil:
+            assert abs(posisi - nilai) < 1e-6
+
+
+class TestTimeTicks:
+    """Sumbu waktu harus di jam bulat, nomor hari saat ganti tanggal."""
+
+    def test_tick_di_jam_bulat(self):
+        frame = _frame(120)
+        posisi = ChartService._time_ticks(frame)
+        assert posisi
+        jam = [frame.index[i].hour for i in posisi]
+        assert all(j % 6 == 0 for j in jam), f"tick bukan di jam bulat: {jam}"
+
+    def test_cukup_banyak_tick(self):
+        """Sekitar 4 tick per hari, seperti TradingView."""
+        frame = _frame(120)
+        posisi = ChartService._time_ticks(frame)
+        assert len(posisi) >= 8, f"tick terlalu jarang: {len(posisi)}"
+
+    def test_data_kosong_tidak_makes_crash(self):
+        frame = _frame(120)
+        posisi = ChartService._time_ticks(frame.iloc[0:0])
+        assert isinstance(posisi, list)
+
+
+class TestFormatHelper:
+    def test_volume_ringkas(self):
+        assert _fmt_volume(12252) == '12.252K'
+        assert _fmt_volume(25014) == '25.014K'
+        assert _fmt_volume(1_500_000) == '1.500M'
+
+    def test_tanda_minus_tradingview(self):
+        """TradingView pakai minus U+2212, bukan '-'."""
+        assert _fmt_signed(-0.44, 2) == '−0.44'
+        assert _fmt_signed(0.44, 2) == '0.44'
+
+
+class TestHeaderFormat:
+    """Header harus 4 baris dengan format TradingView."""
+
+    @staticmethod
+    def _render():
+        frame = _frame()
+
+        class FakeTicker:
+            def __init__(self, ticker):
+                pass
+
+            def history(self, interval=None, period=None, timeout=None):
+                return frame.copy()
+
+        with patch('yfinance.Ticker', FakeTicker):
+            return ChartService().generate_price_chart('BTC-USD', '1h', '5d')
+
+    def test_gambar_png_valid(self):
+        buf = self._render()
+        assert buf is not None
+        assert buf.getvalue()[:4] == b'\x89PNG'
+
+    def test_ukuran_gambar_800x720(self):
+        """Ukuran sama dengan referensi TradingView."""
+        from PIL import Image
+        buf = self._render()
+        im = Image.open(buf)
+        assert im.size == (800, 720), f"ukuran {im.size}, harusnya (800, 720)"
+
+    def test_warna_badge_terpakai(self):
+        """Level indikator pakai warna TradingView: biru = BB, oranye =
+        basis/MA, merah = harga terakhir."""
+        assert THEME['bb'] == '#2962FF'
+        assert THEME['ma'] == '#FF9800'
+        assert THEME['badge_last'] == '#EF5350'
+        assert THEME['rsi'] == '#7C4DFF'
+
+    def test_volume_profile_ada_di_header(self):
+        """Baris VPVR harus ada - ini yang bikin header beda dari chart
+        biasa."""
+        import services.chart_service as cs
+        src = open(cs.__file__, encoding='utf-8').read()
+        assert 'VPVR Number Of Rows' in src
+        assert 'BB 20 2' in src
+        assert 'RSI 14 SMA 14' in src
+        assert 'MACD 12 26 close 9' in src
+
+    def test_watermark_ada(self):
+        import services.chart_service as cs
+        src = open(cs.__file__, encoding='utf-8').read()
+        assert '@ochobot' in src

@@ -1,12 +1,16 @@
-"""
-Chart generation service - TradingView-style advanced chart.
+"""Chart generation service - TradingView-style advanced chart.
 
-Tata letak meniru TradingView "advanced chart":
-  - header: simbol, exchange, timeframe, lalu baris nilai indikator
-  - panel harga: candlestick + Bollinger Band + MA + garis POC
-  - volume profile di sisi kanan (histogram volume per level harga)
-  - panel RSI (14) dengan band 30-70
-  - panel MACD (12, 26, 9)
+Tata letak meniru widget "Advanced Chart" TradingView:
+
+  - header 4 baris di atas: simbol + timeframe + bursa, lalu OHLC, lalu
+    nilai Bollinger Band, lalu ringkasan volume profile
+  - panel harga: candlestick + Bollinger Band + MA, dengan volume profile
+    (VPVR) digambar INSIDE panel harga dari tepi kanan ke kiri
+  - skala harga di kanan, dengan badge berwarna untuk level indikator
+    (biru = BB, oranye = basis, merah = harga terakhir, abu = close
+    sebelumnya)
+  - panel RSI (14) dengan fill lavender dan badge nilai di kanan
+  - panel MACD (12, 26, 9) dengan badge nilai di kanan
 
 Indikator dihitung dengan fungsi yang SAMA dengan yang dipakai mesin sinyal
 (`utils/indicators.py`), jadi angka yang tampil di chart sama dengan yang
@@ -14,7 +18,9 @@ dipakai bot untuk menghitung TP/SL - bukan versi lain dari rumus yang sama.
 
 Volume profile dihitung dari bar yang tersedia: harga dipecah ke beberapa
 level, volume tiap bar dikumpulkan ke levelnya, lalu level dengan volume
-terbesar jadi POC (Point of Control).
+terbesar jadi POC (Point of Control). Tiap level dipisah jadi volume bar
+naik dan volume bar turun, supaya histogrammya bisa dibedakan seperti di
+TradingView.
 """
 import io
 import logging
@@ -33,8 +39,8 @@ from utils.indicators import (calculate_rsi, calculate_macd,
 logger = logging.getLogger(__name__)
 
 
-# Palet tema terang (TradingView "Light"). diubah di sini kalau mau tema
-# gelap - semua warna chart diambil dari dict ini.
+# Palet tema terang (TradingView "Light"). Semua warna chart diambil dari
+# dict ini - tema gelap tinggal ganti isi dictnya.
 THEME = {
     'bg': '#FFFFFF',
     'panel': '#FFFFFF',
@@ -48,22 +54,34 @@ THEME = {
     'bb_fill': '#2962FF',
     'ma': '#FF9800',
     'rsi': '#7C4DFF',
+    'rsi_fill': '#EDE7FF',
     'macd': '#2962FF',
     'macd_signal': '#FF9800',
-    'vp_up': '#9EC5FE',
-    'vp_down': '#F0D48C',
+    # Volume profile: kuning = volume bar naik, biru muda = bar turun.
+    'vp_up': '#F0C808',
+    'vp_down': '#A9D8F5',
     'vp_poc': '#2962FF',
+    'badge_last': '#EF5350',
+    'badge_prev': '#787B86',
+    'watermark': '#9DB4D4',
 }
 
 # Jumlah level harga untuk volume profile, dan berapa persen volume yang
 # dianggap "value area" (area di sekitar POC tempat harga dwells).
-VP_BINS = 40
+VP_BINS = 24
 VP_VALUE_AREA = 0.70
 
 # Lebar kolom untuk gambar (px). Telegram compressing foto, jadi jangan
 # terlalu kecil - teks header jadi tidak terbaca.
-DEFAULT_WIDTH = 1000
-DEFAULT_HEIGHT = 760
+DEFAULT_WIDTH = 800
+DEFAULT_HEIGHT = 720
+
+# Area gambar. Kolom kanan dikasih ruang khusus untuk skala harga +
+# badge - di TradingView label harga ada di luar area plot.
+FIG_LEFT = 0.010
+FIG_RIGHT = 0.925
+# Tepi kanan strip skala harga (dalam koordinat figure).
+FIG_SCALE_RIGHT = 0.990
 
 
 def _is_crypto(ticker: str) -> bool:
@@ -82,11 +100,26 @@ def _exchange_label(ticker: str) -> str:
     return 'Yahoo Finance'
 
 
+def _num(value, default: float = 0.0) -> float:
+    """Angka finite atau default."""
+    if value is None:
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if v != v or v in (float('inf'), float('-inf')):
+        return default
+    return v
+
+
 def _fmt_price(value, crypto: bool, decimals: int | None = None) -> str:
     """Harga dengan desimal menyesuaikan besarnya angka.
 
-    Coin subunit ($0,1557) dibulatkan dua desimal jadi "$0,16" - level
+    Coin subunit ($0,1557) dibulatkan dua desimal jadi "$0.16" - level
     entry/TP/SL jadi tidak bisa dibedakan. Jadi desimalnya ikut menyesuaikan.
+
+    Pemisah desimal pakai titik (gaya TradingView), bukan koma.
     """
     if value is None:
         return '-'
@@ -110,10 +143,29 @@ def _fmt_price(value, crypto: bool, decimals: int | None = None) -> str:
     return f"{v:,.8f}"
 
 
+def _fmt_volume(value) -> str:
+    """Volume ringkas gaya TradingView: 12.252K / 25.014M."""
+    v = abs(_num(value))
+    if v >= 1e9:
+        return f"{v / 1e9:,.3f}B"
+    if v >= 1e6:
+        return f"{v / 1e6:,.3f}M"
+    if v >= 1e3:
+        return f"{v / 1e3:,.3f}K"
+    return f"{v:,.0f}"
+
+
+def _fmt_signed(value, decimals: int = 2) -> str:
+    """Angka bertanda dengan minus '−' (U+2212), gaya TradingView."""
+    v = _num(value)
+    text = f"{abs(v):,.{decimals}f}"
+    return f"−{text}" if v < 0 else text
+
+
 def _price_decimals(value, crypto: bool) -> int:
     """Desimal untuk label harga - ikut besarnya harga.
 
-    Coin subunit ($0,1557) jadi "$0,16" kalau dua desimal - level entry,
+    Coin subunit ($0,1557) jadi "$0.16" kalau dua desimal - level entry,
     TP, dan SL jadi tidak bisa dibedakan. Jadi desimalnya menyesuaikan
     besarnya angka, sama seperti format harga di pesan notifikasi.
     """
@@ -178,6 +230,7 @@ def _volume_profile(df: pd.DataFrame, bins: int = VP_BINS):
     Mengembalikan dict dengan:
       - centers: harga tiap level
       - vol: volume tiap level
+      - vol_up / vol_down: volume tiap level dari bar naik / bar turun
       - poc: harga dengan volume terbesar
       - va_low / va_high: batas value area (70% volume di sekitar POC)
       - up_vol / down_vol: volume di atas / di bawah harga terakhir
@@ -185,6 +238,7 @@ def _volume_profile(df: pd.DataFrame, bins: int = VP_BINS):
     try:
         high = df['High'].to_numpy(dtype=float)
         low = df['Low'].to_numpy(dtype=float)
+        open_ = df['Open'].to_numpy(dtype=float)
         close = df['Close'].to_numpy(dtype=float)
         volume = df['Volume'].fillna(0).to_numpy(dtype=float)
     except (KeyError, TypeError, ValueError):
@@ -204,6 +258,14 @@ def _volume_profile(df: pd.DataFrame, bins: int = VP_BINS):
     idx = np.clip(np.digitize(typical, edges) - 1, 0, bins - 1)
     vol = np.zeros(bins)
     np.add.at(vol, idx, volume)
+
+    # Volume tiap level dipisah bar naik dan bar turun, supaya histogram
+    # bisa dibedakan seperti di TradingView.
+    is_up = close >= open_
+    vol_up = np.zeros(bins)
+    vol_down = np.zeros(bins)
+    np.add.at(vol_up, idx[is_up], volume[is_up])
+    np.add.at(vol_down, idx[~is_up], volume[~is_up])
 
     total = float(vol.sum())
     if total <= 0:
@@ -232,6 +294,8 @@ def _volume_profile(df: pd.DataFrame, bins: int = VP_BINS):
     return {
         'centers': centers,
         'vol': vol,
+        'vol_up': vol_up,
+        'vol_down': vol_down,
         'poc': float(centers[poc_i]),
         'poc_i': poc_i,
         'va_low': float(centers[lo_i]),
@@ -270,7 +334,7 @@ class ChartService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _style_axis(ax, show_x: bool = False):
+    def _style_axis(ax, show_x: bool = False, right_axis: bool = True):
         """Grid tipis, tanpa border atas - gaya TradingView."""
         ax.set_facecolor(THEME['panel'])
         ax.grid(True, color=THEME['grid'], linewidth=0.8, alpha=0.9)
@@ -282,6 +346,12 @@ class ChartService:
                        labelbottom=show_x, length=0)
         if not show_x:
             ax.tick_params(labelbottom=False)
+        if right_axis:
+            # TradingView menaruh skala indikator di KANAN.
+            ax.yaxis.tick_right()
+            ax.yaxis.set_label_position('right')
+        else:
+            ax.yaxis.tick_left()
 
     @staticmethod
     def _draw_candles(ax, df: pd.DataFrame):
@@ -313,31 +383,37 @@ class ChartService:
         """
         # Perkiraan lebar satu karakter DejaVu Sans 9pt, dalam satuan lebar
         # sumbu header. 9pt = 12,5px di dpi 100, lebar karakter ~0,64em ->
-        # ~8px; sumbu header ~875px -> 0,009 per karakter.
-        char_w = 0.0092
+        # ~8px; sumbu header ~780px -> 0,010 per karakter.
+        char_w = 0.0102
         x = 0.0
         for label, value, color in items:
             if label:
-                ax.text(x, y, label, fontsize=fontsize, color=THEME['muted'],
+                ax.text(x, y, label, fontsize=fontsize, color=THEME['text'],
                         va='top', transform=ax.transAxes)
                 x += len(label) * char_w
             ax.text(x, y, value, fontsize=fontsize, color=color, va='top',
                     transform=ax.transAxes)
-            x += (len(value) + 1.4) * char_w
+            x += (len(value) + 0.9) * char_w
 
     @classmethod
     def _draw_header(cls, ax, ticker: str, df: pd.DataFrame, bb, rsi, macd,
                      vp, crypto: bool, interval: str):
-        """Header: simbol, exchange, timeframe, dan nilai indikator."""
+        """Header 4 baris: simbol, OHLC, Bollinger Band, volume profile."""
         ax.axis('off')
         tr = ax.transAxes
         symbol = str(ticker).replace('.JK', '').replace('-USD', '').replace(
             '-USDT', '')
-        title = f"{symbol} · {interval} · {_exchange_label(ticker)}"
-        ax.text(0.0, 0.92, title, fontsize=11, fontweight='bold',
-                color=THEME['text'], va='top', ha='left', transform=tr)
-        # Titik hijau penanda koneksi (seperti badge exchange di TV)
-        ax.plot([0.995], [0.86], marker='o', markersize=6,
+        exchange = _exchange_label(ticker)
+        title = f"{symbol} · {interval} · {exchange}"
+        ax.text(0.0, 0.95, title, fontsize=11.5, color=THEME['text'],
+                va='top', ha='left', transform=tr)
+
+        # Titik hijau penanda koneksi, menempel di kanan judul.
+        char_w = 0.0102
+        dot_x = len(title) * char_w + 0.028
+        ax.plot([dot_x], [0.80], marker='o', markersize=14,
+                color=THEME['up'], alpha=0.18, transform=tr, clip_on=False)
+        ax.plot([dot_x], [0.80], marker='o', markersize=6.5,
                 color=THEME['up'], transform=tr, clip_on=False)
 
         o = float(df['Open'].iloc[-1])
@@ -350,131 +426,261 @@ class ChartService:
         change = c - prev_c
         pct = (change / prev_c * 100.0) if prev_c else 0.0
         dec = _price_decimals(c, crypto)
+        # TradingView mewarnai keempat nilai OHLC dengan warna arah bar
+        # terakhir - jadi kalau bar terakhir turun, semuanya merah.
         up_color = THEME['up'] if change >= 0 else THEME['down']
 
         cls._header_row(ax, [
-            ('O ', _fmt_price(o, crypto, dec), THEME['down']),
-            ('H ', _fmt_price(h, crypto, dec), THEME['up']),
-            ('L ', _fmt_price(l, crypto, dec), THEME['down']),
-            ('C ', _fmt_price(c, crypto, dec), THEME['bb']),
-            ('', f"{change:+,.{dec}f}", up_color),
-            ('', f"({pct:+.2f}%)", up_color),
-        ], 0.52)
+            ('O', _fmt_price(o, crypto, dec), up_color),
+            (' H', _fmt_price(h, crypto, dec), up_color),
+            (' L', _fmt_price(l, crypto, dec), up_color),
+            (' C', _fmt_price(c, crypto, dec), up_color),
+            ('  ', _fmt_signed(change, dec), up_color),
+            (f" ({pct:+.2f}%)", '', up_color),
+        ], 0.66)
 
-        items = [
-            ('BB 20 2 ', _fmt_price(bb['upper'].iloc[-1], crypto, dec),
-             THEME['bb']),
-            ('', _fmt_price(bb['middle'].iloc[-1], crypto, dec), THEME['bb']),
-            ('', _fmt_price(bb['lower'].iloc[-1], crypto, dec), THEME['bb']),
-        ]
+        # Baris Bollinger Band: basis dulu (warna MA), lalu atas dan bawah
+        # (warna band) - urutan TradingView.
+        cls._header_row(ax, [
+            ('BB 20 2 ', _fmt_price(bb['middle'].iloc[-1], crypto, dec),
+             THEME['ma']),
+            (' ', _fmt_price(bb['upper'].iloc[-1], crypto, dec), THEME['bb']),
+            (' ', _fmt_price(bb['lower'].iloc[-1], crypto, dec), THEME['bb']),
+        ], 0.44)
+
         if vp:
-            items += [
-                ('VPVR ', f"Rows {vp['rows']}", THEME['text']),
-                ('', 'Value Area 70%', THEME['muted']),
-                ('', f"{vp['total'] / 1e6:,.2f}M", THEME['text']),
-            ]
-        cls._header_row(ax, items, 0.12)
+            cls._header_row(ax, [
+                ('VPVR Number Of Rows ', f"{vp['rows']}", THEME['text']),
+                (' Up/Down ', f"{int(VP_VALUE_AREA * 100)}", THEME['text']),
+                (' ', _fmt_volume(vp['up_vol']), THEME['bb']),
+                (' ', _fmt_volume(vp['down_vol']), THEME['ma']),
+                (' ', _fmt_volume(vp['total']), THEME['text']),
+            ], 0.22)
 
         return {'rsi': rsi, 'macd': macd, 'dec': dec}
 
     @staticmethod
-    def _draw_volume_profile(ax_vp, vp, dec: int, crypto: bool):
-        """Volume profile di kanan: histogram per level harga + POC."""
-        # Latar transparan: label harga panel harga ada di sebelah kiri
-        # kolom ini dan harus tetap terlihat - kalau latarnya opaque,
-        # label itu tertimpa.
-        ax_vp.set_facecolor('none')
-        for side in ('top', 'right', 'bottom', 'left'):
-            ax_vp.spines[side].set_visible(False)
-        ax_vp.set_xticks([])
-        ax_vp.grid(False)
-        # Sumbu harga sudah ditampilkan panel harga (kiri dari kolom ini),
-        # jadi di sini disembunyikan supaya tidak dobel.
-        ax_vp.yaxis.set_visible(False)
+    def _draw_volume_profile(ax_price, vp, n_bars: int, frac: float = 0.30):
+        """Volume profile INSIDE panel harga, tumbuh dari tepi kanan ke kiri.
 
+        Tiap level harga dapat dua segmen: volume bar naik (kuning) dan
+        volume bar turun (biru muda). Panjang bar sebanding volume level
+        itu terhadap level tersibuk.
+
+        Bar digambar sebagai OVERLAY di atas candle (TradingView juga
+        begini) - bukan kolom terpisah, jadi panel RSI/MACD tetap bisa
+        memakai lebar penuh.
+        """
         centers = vp['centers']
         vol = vp['vol']
-        poc_i = vp['poc_i']
+        vol_up = vp['vol_up']
+        vol_down = vp['vol_down']
         peak = float(vol.max()) or 1.0
         heights = (centers[1] - centers[0]) * 0.85 if len(centers) > 1 else 1.0
 
-        colors = []
-        for i in range(len(centers)):
-            if i == poc_i:
-                colors.append(THEME['vp_poc'])
-            elif i > poc_i:
-                colors.append(THEME['vp_up'])
-            else:
-                colors.append(THEME['vp_down'])
+        right = n_bars - 0.5
+        total_width = n_bars * frac
+        up_len = (vol_up / peak) * total_width
+        down_len = (vol_down / peak) * total_width
 
-        # Bar mulai setelah area label harga panel harga (kiri kolom ini),
-        # jadi angka skala harga tetap terbaca.
-        ax_vp.barh(centers, (vol / peak) * 0.55, height=heights, color=colors,
-                   left=0.42, linewidth=0)
-        ax_vp.set_xlim(0, 1.0)
-
-        return colors
+        # Segmen volume naik menempel di tepi kanan, volume turun di
+        # sebelahnya (ke kiri).
+        ax_price.barh(centers, up_len, height=heights,
+                      left=right - up_len, color=THEME['vp_up'],
+                      linewidth=0, zorder=1)
+        ax_price.barh(centers, down_len, height=heights,
+                      left=right - up_len - down_len, color=THEME['vp_down'],
+                      linewidth=0, zorder=1)
 
     @staticmethod
-    def _draw_price_labels(ax_vp, levels, dec: int, crypto: bool):
-        """Kotak harga di kanan (last price, high, low).
+    def _scale_x() -> float:
+        """Koordinat sumbu-x untuk tepi kanan strip skala harga."""
+        return (FIG_SCALE_RIGHT - FIG_LEFT) / (FIG_RIGHT - FIG_LEFT)
 
-        Level dengan harga sama digabung jadi satu kotak - kalau high bar
-        terakhir sama dengan close, dua kotak bertumpuk di tempat yang sama.
+    @staticmethod
+    def _time_ticks(df: pd.DataFrame, max_ticks: int = 20):
+        """Posisi tick waktu di jam-jam bulat (TradingView juga begitu).
+
+        Tick diambil dari bar yang jamnya kelipatan langkah (6 jam, 3
+        jam, dst) - bukan setiap N bar - supaya labelnya tidak semuanya
+        jam yang sama. Kira-kira 4 tick per hari, seperti di TradingView.
         """
-        merged: dict[float, str] = {}
-        for value, color, label in levels:
-            if value is None:
+        idx = df.index
+        try:
+            jam_total = (idx[-1] - idx[0]).total_seconds() / 3600.0
+        except Exception:
+            jam_total = 24.0
+        if jam_total > 24:
+            langkah = 6
+        elif jam_total > 6:
+            langkah = 3
+        else:
+            langkah = 1
+
+        posisi = []
+        for i, stamp in enumerate(idx):
+            try:
+                jam = stamp.hour + stamp.minute / 60.0
+            except Exception:
                 continue
-            key = round(float(value), 10)
-            # Prioritas: last price > high > low (kotak terakhir menimpa)
-            merged[key] = color
-        for value, color in merged.items():
-            ax_vp.text(1.02, value, f" {_fmt_price(value, crypto, dec)} ",
-                       fontsize=8, color='#FFFFFF', va='center', ha='left',
-                       transform=ax_vp.get_yaxis_transform(),
-                       clip_on=False,
-                       bbox=dict(boxstyle='square,pad=0.25', facecolor=color,
-                                 edgecolor='none'))
+            # Geser 6 jam supaya tick jatuh di 06:00 / 18:00 - bukan
+            # 00:00 / 12:00. Label 00:00 bikin agak aneh, TradingView
+            # juga menghindari tengah malam.
+            if abs((jam + 6) % langkah) < 1e-9:
+                posisi.append(i)
+        if not posisi:
+            langkah_bar = max(1, len(idx) // max_ticks)
+            posisi = list(range(0, len(idx), langkah_bar))
+        elif len(posisi) > max_ticks:
+            # Perbesar langkah jam sampai ticknya tidak terlalu banyak.
+            # Dilompat tidak dipakai - tick yang dilewati bisa jatuh
+            # semua di jam yang sama, jadi labelnya jadi repetitif.
+            for langkah_baru in (24, 12, 8, 6, 4, 3, 2):
+                if langkah_baru <= langkah:
+                    continue
+                calon = [i for i, stamp in enumerate(idx)
+                         if abs((stamp.hour + stamp.minute / 60.0 + 6)
+                                % langkah_baru) < 1e-9]
+                if len(calon) <= max_ticks:
+                    posisi = calon
+                    break
+            else:
+                langkah_bar = max(1, len(idx) // max_ticks)
+                posisi = list(range(0, len(idx), langkah_bar))
+        return posisi
+
+    @classmethod
+    def _draw_price_scale(cls, ax, lo: float, hi: float, dec: int,
+                          crypto: bool, badges):
+        """Skala harga di kanan: label biasa + badge berwarna.
+
+        `badges` = daftar (harga, warna, prioritas). Level yang punya
+        badge >= 1 tidak digambar ulang sebagai label biasa.
+        """
+        ax.tick_params(axis='y', labelleft=False, labelright=False)
+        scale_x = cls._scale_x()
+
+        # Tick "bulat" seperti TradingView (1 / 2 / 2.5 / 5 x 10^n).
+        locator = matplotlib.ticker.MaxNLocator(nbins=8, steps=[1, 2, 2.5, 5, 10])
+        ticks = locator.tick_values(lo, hi)
+
+        dipakai: set[float] = set()
+        for harga, _warna, _prior in badges:
+            dipakai.add(round(float(harga), 8))
+
+        for t in ticks:
+            if lo <= t <= hi and round(float(t), 8) not in dipakai:
+                ax.text(scale_x, t, _trim_zeros(_fmt_price(t, crypto, dec)),
+                        transform=ax.get_yaxis_transform(),
+                        fontsize=8, color=THEME['text'],
+                        va='center', ha='right', clip_on=False)
+
+        # Badge: kotak warna dengan angka putih di dalamnya.
+        #
+        # Badge yang tumpang tindih disorhkan ke atas - TradingView juga
+        # begitu, jadi close terakhir dan close sebelumnya tetap terbaca
+        # dua-duanya kalau harganya berdekatan.
+        lo_ax, hi_ax = ax.get_ylim()
+        for harga, warna, posisi in cls._spread(
+                [(b[0], b[1]) for b in badges], lo_ax, hi_ax):
+            ax.text(scale_x, posisi,
+                    f" {_trim_zeros(_fmt_price(harga, crypto, dec))} ",
+                    transform=ax.get_yaxis_transform(),
+                    fontsize=8, color='#FFFFFF', va='center', ha='right',
+                    clip_on=False,
+                    bbox=dict(boxstyle='square,pad=0.22', facecolor=warna,
+                              edgecolor='none'), zorder=5)
+
+    @staticmethod
+    def _spread(items, lo: float, hi: float, min_gap: float = 0.050):
+        """Pisahkan label yang tumpang tindih.
+
+        `items` = daftar (nilai, warna). Kembalikan daftar
+        (nilai_awal, warna, posisi_baru). TradingView juga menyorhkan
+        label yang bertabrakan - jadi close terakhir dan close sebelumnya
+        tetap terbaca dua-duanya kalau harganya berdekatan.
+        """
+        if hi <= lo:
+            return [(v, w, v) for v, w in items]
+        urut = sorted(((_num(v) - lo) / (hi - lo), v, w) for v, w in items)
+        out = []
+        prev = -1e9
+        for frac, v, w in urut:
+            frac = max(frac, prev + min_gap)
+            out.append((v, w, lo + frac * (hi - lo)))
+            prev = frac
+        return out
+
 
     @classmethod
     def _draw_rsi(cls, ax, rsi_series, df: pd.DataFrame):
-        """Panel RSI dengan band 30-70."""
+        """Panel RSI: garis ungu, fill lavender di bawahnya, badge nilai."""
         x = np.arange(len(rsi_series))
         values = rsi_series.to_numpy(dtype=float)
 
-        ax.axhspan(30, 70, color=THEME['up'], alpha=0.06, linewidth=0)
+        finite = values[~np.isnan(values)]
+        if len(finite):
+            lo = max(0.0, min(float(finite.min()) - 6, 28))
+            hi = min(100.0, max(float(finite.max()) + 6, 72))
+        else:
+            lo, hi = 0.0, 100.0
+        ax.set_ylim(lo, hi)
+
+        # Fill dari garis ke bawah panel (gaya TradingView).
+        filled = np.where(np.isnan(values), np.nan, values)
+        ax.fill_between(x, filled, lo, color=THEME['rsi_fill'],
+                        linewidth=0, zorder=1)
         ax.axhline(70, color=THEME['muted'], linewidth=0.7, linestyle='--',
-                   alpha=0.7)
+                   alpha=0.8)
         ax.axhline(30, color=THEME['muted'], linewidth=0.7, linestyle='--',
-                   alpha=0.7)
-        ax.plot(x, values, color=THEME['rsi'], linewidth=1.0)
+                   alpha=0.8)
+        ax.plot(x, values, color=THEME['rsi'], linewidth=1.1, zorder=3)
 
         last = values[-1] if len(values) else 50.0
         if last != last:
             last = 50.0
         cls._header_row(ax, [
             ('RSI 14 SMA 14 ', f"{last:.2f}", THEME['rsi']),
-        ], 1.08)
+        ], 0.97)
 
-        finite = values[~np.isnan(values)]
-        if len(finite):
-            lo = max(0.0, min(float(finite.min()) - 6, 28))
-            hi = min(100.0, max(float(finite.max()) + 6, 72))
-            ax.set_ylim(lo, hi)
+        # Badge nilai RSI di kanan, sama seperti TradingView.
+        scale_x = cls._scale_x()
+        ax.text(scale_x, last, f" {last:.2f} ",
+                transform=ax.get_yaxis_transform(), fontsize=8,
+                color='#FFFFFF', va='center', ha='right', clip_on=False,
+                bbox=dict(boxstyle='square,pad=0.22', facecolor=THEME['rsi'],
+                          edgecolor='none'), zorder=5)
 
     @classmethod
     def _draw_macd(cls, ax, macd_data, df: pd.DataFrame):
-        """Panel MACD: histogram + garis MACD + garis signal."""
+        """Panel MACD: histogram + garis MACD + garis signal + badge."""
         x = np.arange(len(macd_data['macd']))
         macd_line = macd_data['macd'].to_numpy(dtype=float)
         signal_line = macd_data['signal'].to_numpy(dtype=float)
         hist = macd_data['histogram'].to_numpy(dtype=float)
 
-        colors = np.where(hist >= 0, THEME['up'], THEME['down'])
-        ax.bar(x, hist, color=colors, width=0.62, linewidth=0)
-        ax.plot(x, macd_line, color=THEME['macd'], linewidth=1.0)
-        ax.plot(x, signal_line, color=THEME['macd_signal'], linewidth=1.0)
+        # Rentang y harus ikut garis MACD dan signal juga - kalau cuma
+        # histogram, garisnya bisa keluar panel (dan badge nilainya jadi
+        # tidak kelihatan).
+        semua = np.concatenate([hist, macd_line, signal_line])
+        finite = semua[~np.isnan(semua)]
+        peak = max(float(np.abs(finite).max()), 1e-9) if len(finite) else 1.0
+        if len(finite):
+            ax.set_ylim(-peak * 1.35, peak * 1.35)
+
+        # Histogram: warna merah/ hijau, opacity ikut besarnya bar - bar
+        # kecil jadi pucat, seperti di TradingView.
+        for i, h in enumerate(hist):
+            if h != h:
+                continue
+            alpha = min(1.0, abs(h) / peak) * 0.85 + 0.15
+            color = THEME['up'] if h >= 0 else THEME['down']
+            ax.bar(i, h, width=0.62, color=color, alpha=alpha,
+                   linewidth=0, zorder=2)
+
+        ax.plot(x, macd_line, color=THEME['macd'], linewidth=1.0, zorder=3)
+        ax.plot(x, signal_line, color=THEME['macd_signal'], linewidth=1.0,
+                zorder=3)
         ax.axhline(0, color=THEME['muted'], linewidth=0.6, alpha=0.6)
 
         def _fmt(v):
@@ -491,23 +697,34 @@ class ChartService:
                 return f"{v:+.5f}"
             return f"{v:+.7f}"
 
+        last_hist = hist[-1] if len(hist) else 0.0
+        last_macd = macd_line[-1] if len(macd_line) else 0.0
+        last_signal = signal_line[-1] if len(signal_line) else 0.0
+        hist_color = THEME['up'] if (len(hist) and last_hist >= 0) else THEME['down']
+
+        # Urutan TradingView: nilai histogram dulu, lalu MACD, lalu signal.
         cls._header_row(ax, [
-            ('MACD 12 26 close 9 ',
-             _fmt(macd_line[-1] if len(macd_line) else 0.0), THEME['macd']),
-            ('', _fmt(signal_line[-1] if len(signal_line) else 0.0),
-             THEME['macd_signal']),
-            ('', _fmt(hist[-1] if len(hist) else 0.0),
-             THEME['up'] if (len(hist) and hist[-1] >= 0) else THEME['down']),
-        ], 1.08)
+            ('MACD 12 26 close 9 ', _fmt(last_hist), hist_color),
+            (' ', _fmt(last_macd), THEME['macd']),
+            (' ', _fmt(last_signal), THEME['macd_signal']),
+        ], 0.97)
 
-        finite = hist[~np.isnan(hist)]
-        if len(finite):
-            span = max(float(np.abs(finite).max()), 1e-9)
-            ax.set_ylim(-span * 1.6, span * 1.6)
+        # Badge nilai di kanan, urut dari nilai tertinggi.
+        scale_x = cls._scale_x()
+        lo_ax, hi_ax = ax.get_ylim()
+        badges = [
+            (last_signal, THEME['macd_signal']),
+            (last_macd, THEME['macd']),
+            (last_hist, hist_color),
+        ]
+        for value, warna, posisi in cls._spread(badges, lo_ax, hi_ax,
+                                                min_gap=0.055):
+            ax.text(scale_x, posisi, f" {_fmt_abs(value)} ",
+                    transform=ax.get_yaxis_transform(), fontsize=8,
+                    color='#FFFFFF', va='center', ha='right', clip_on=False,
+                    bbox=dict(boxstyle='square,pad=0.22', facecolor=warna,
+                              edgecolor='none'), zorder=5)
 
-        # Sumbu MACD: nilai bisa sangat kecil (coin subunit), jadi pakai
-        # notasi ringkas "1e-08" daripada angka desimal panjang - dan
-        # matikan offset matplotlib yang akan menabrak legend di atas.
         ax.ticklabel_format(axis='y', style='plain', useOffset=False)
         ax.yaxis.set_major_formatter(
             matplotlib.ticker.FuncFormatter(lambda v, _pos: f"{v:.3g}"))
@@ -563,17 +780,18 @@ class ChartService:
             fig = plt.figure(figsize=(width / 100, height / 100), dpi=100,
                              facecolor=THEME['bg'])
             outer = fig.add_gridspec(
-                4, 2,
-                height_ratios=[0.62, 4.7, 1.35, 1.55],
-                width_ratios=[25, 2.8],
-                left=0.030, right=0.905, top=0.985, bottom=0.075,
-                hspace=0.16, wspace=0.015)
+                4, 1,
+                height_ratios=[0.95, 3.5, 1.85, 2.05],
+                left=FIG_LEFT, right=FIG_RIGHT, top=0.985, bottom=0.075,
+                hspace=0.10)
 
-            ax_head = fig.add_subplot(outer[0, :])
+            ax_head = fig.add_subplot(outer[0, 0])
             ax_price = fig.add_subplot(outer[1, 0])
-            ax_vp = fig.add_subplot(outer[1, 1], sharey=ax_price)
-            ax_rsi = fig.add_subplot(outer[2, 0], sharex=ax_price)
-            ax_macd = fig.add_subplot(outer[3, 0], sharex=ax_price)
+            # RSI/MACD punya sumbu sendiri (bukan sharex) - volume profile
+            # digambar sebagai overlay di panel harga, jadi panel bawah
+            # tetap bisa memakai lebar penuh.
+            ax_rsi = fig.add_subplot(outer[2, 0])
+            ax_macd = fig.add_subplot(outer[3, 0])
 
             self._draw_candles(ax_price, df)
 
@@ -585,7 +803,6 @@ class ChartService:
             span = max(hi - lo, 1e-9)
             pad = span * 0.06
             ax_price.set_ylim(lo - pad, hi + pad)
-            ax_price.set_xlim(-0.5, n - 0.5)
 
             if 'bb' in indicators:
                 ax_price.plot(x, bb['upper'], color=THEME['bb'], linewidth=0.9)
@@ -598,8 +815,6 @@ class ChartService:
             if 'ma' in indicators:
                 ax_price.plot(x, ma, color=THEME['ma'], linewidth=1.1)
 
-            dec = _axis_decimals(lo, hi, crypto)
-
             # Garis POC + area value, digambar di panel harga
             if vp:
                 ax_price.axhline(y=vp['poc'], color=THEME['vp_poc'],
@@ -608,70 +823,76 @@ class ChartService:
                                  color=THEME['vp_poc'], alpha=0.05,
                                  linewidth=0)
 
-            self._style_axis(ax_price)
-            ax_price.yaxis.tick_right()
-            ax_price.yaxis.set_label_position('right')
-            ax_price.tick_params(axis='y', colors=THEME['muted'], labelsize=8,
-                                 length=0)
-            ax_price.yaxis.set_major_formatter(
-                matplotlib.ticker.FuncFormatter(
-                    lambda v, _pos: _trim_zeros(
-                        _fmt_price(v, crypto, dec))))
+            self._style_axis(ax_price, right_axis=False)
 
-            # Volume profile + label harga
+            # Watermark di tengah panel harga.
+            ax_price.text(0.5, 0.55, '@ochobot', transform=ax_price.transAxes,
+                          fontsize=11, color=THEME['watermark'], ha='center',
+                          va='center', zorder=1)
+
             if vp:
-                self._draw_volume_profile(ax_vp, vp, dec, crypto)
-                last = float(df['Close'].iloc[-1])
-                levels = [
-                    (float(df['High'].iloc[-1]), THEME['down'], 'H'),
-                    (last, THEME['bb'], 'LAST'),
-                    (float(df['Low'].iloc[-1]), THEME['up'], 'L'),
-                ]
-                self._draw_price_labels(ax_vp, levels, dec, crypto)
-            else:
-                ax_vp.set_visible(False)
+                self._draw_volume_profile(ax_price, vp, n)
+            ax_price.set_xlim(-0.5, n - 0.5)
+
+            dec = _axis_decimals(lo, hi, crypto)
+            last_close = float(df['Close'].iloc[-1])
+            prev_close = float(df['Close'].iloc[-2]) if len(df) > 1 else last_close
+
+            # Garis harga terakhir (merah solid) - TradingView selalu
+            # menggambar garis ini.
+            ax_price.axhline(y=last_close, color=THEME['badge_last'],
+                             linewidth=1.0, zorder=4)
+
+            # Badge skala harga: level indikator diberi warna, harga
+            # terakhir merah, close sebelumnya abu-abu.
+            badges = [
+                (last_close, THEME['badge_last'], 3),
+                (prev_close, THEME['badge_prev'], 1),
+            ]
+            if 'bb' in indicators:
+                badges.append((float(bb['upper'].iloc[-1]), THEME['bb'], 2))
+                badges.append((float(bb['middle'].iloc[-1]), THEME['ma'], 2))
+                badges.append((float(bb['lower'].iloc[-1]), THEME['bb'], 2))
+            self._draw_price_scale(ax_price, lo, hi, dec, crypto, badges)
 
             if 'rsi' in indicators:
                 self._draw_rsi(ax_rsi, rsi, df)
-                self._style_axis(ax_rsi)
+                self._style_axis(ax_rsi, right_axis=True)
             else:
                 ax_rsi.set_visible(False)
 
             if 'macd' in indicators:
                 self._draw_macd(ax_macd, macd, df)
-                self._style_axis(ax_macd, show_x=True)
+                self._style_axis(ax_macd, show_x=True, right_axis=True)
             else:
                 ax_macd.set_visible(False)
 
-            # Sumbu waktu - tanggal kalau rentangnya lebih dari sehari,
-            # jam kalau masih dalam satu hari.
-            tick_step = max(1, n // 8)
-            positions = list(range(0, n, tick_step))
-            try:
-                span_days = (df.index[-1] - df.index[0]).days
-                fmt = '%d %b' if span_days >= 2 else '%H:%M'
-                labels = []
-                last_label = None
-                for i in positions:
-                    text = df.index[i].strftime(fmt)
-                    # Tanggal yang sama tidak perlu diulang - tick-nya
-                    # bisa jatuh di bar yang beda tapi tanggalnya sama.
-                    if text == last_label:
-                        labels.append('')
+            # Sumbu waktu: jam, dan nomor hari kalau tanggalnya berganti -
+            # gaya TradingView (12:00, 18:00, 26, 06:00, ...).
+            positions = self._time_ticks(df)
+            labels = []
+            last_day = None
+            for i in positions:
+                try:
+                    stamp = df.index[i]
+                    day = stamp.strftime('%d')
+                    if last_day is None or day != last_day:
+                        labels.append(day)
+                        last_day = day
                     else:
-                        labels.append(text)
-                        last_label = text
-            except Exception:
-                labels = [str(i) for i in positions]
+                        labels.append(stamp.strftime('%H:%M'))
+                except Exception:
+                    labels.append(str(i))
             ax_macd.set_xticks(positions)
             ax_macd.set_xticklabels(labels, fontsize=8, color=THEME['muted'])
             ax_macd.set_xlim(-0.5, n - 0.5)
+            ax_rsi.set_xlim(-0.5, n - 0.5)
 
             self._draw_header(ax_head, ticker, df, bb, rsi, macd, vp,
                               crypto, interval)
 
             # Sumber data (chart ini bukan dari TradingView)
-            fig.text(0.985, 0.008, 'Yahoo Finance', fontsize=7,
+            fig.text(0.988, 0.008, 'Yahoo Finance', fontsize=7,
                      color=THEME['muted'], ha='right', va='bottom')
 
             buf = io.BytesIO()
@@ -699,6 +920,21 @@ class ChartService:
             ticker = f"{ticker}-USD"
         return self.generate_price_chart(ticker, interval, period, indicators,
                                          width=width, height=height)
+
+
+def _fmt_abs(value) -> str:
+    """Angka tanpa tanda - untuk badge sumbu MACD."""
+    v = _num(value)
+    av = abs(v)
+    if av >= 100:
+        return f"{av:,.1f}"
+    if av >= 10:
+        return f"{av:,.2f}"
+    if av >= 1:
+        return f"{av:,.3f}"
+    if av >= 0.01:
+        return f"{av:,.5f}"
+    return f"{av:,.7f}"
 
 
 # Singleton instance

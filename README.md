@@ -317,10 +317,16 @@ Rp 5.000. Alert ini ikut toggle "Alert Favorit" di menu /notifikasi.
 
 | Command | Description |
 |---------|-------------|
-| `/chart [CODE] [TF] [PERIOD]` | Generate price chart |
+| `/chart [CODE] [TF] [PERIOD]` | Generate price chart (TradingView-style PNG) |
 | `/chart BTC-USD` | BTC chart default (1h, 5d) |
 | `/chart BBCA 15m 5d` | BBCA chart 15 minutes, 5 days |
 | `/c` | Alias for `/chart` |
+
+Chart-nya dikirim sebagai **foto di dalam chat**, dengan layout sama
+dengan widget *Advanced Chart* TradingView: header 4 baris (OHLC,
+Bollinger Band, VPVR), volume profile sebagai overlay di kanan panel
+harga, badge berwarna di sumbu harga, lalu panel RSI dan MACD dengan
+badge nilai. Detailnya di `docs/SPEC.md` 3.11.
 
 ### Usage Examples
 
