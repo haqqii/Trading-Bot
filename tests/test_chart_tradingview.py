@@ -144,12 +144,17 @@ class TestHeaderFormat:
         assert buf is not None
         assert buf.getvalue()[:4] == b'\x89PNG'
 
-    def test_ukuran_gambar_800x720(self):
-        """Ukuran sama dengan referensi TradingView."""
+    def test_ukuran_gambar_cukup_besar(self):
+        """Gambar harus besar - di layar HP chart kecil tidak terbaca.
+
+        Chart 800px terlalu kecil dibaca di HP, jadi dibesar ke 1080x900
+        dan panel RSI/MACD dikasih ruang lebih.
+        """
         from PIL import Image
         buf = self._render()
         im = Image.open(buf)
-        assert im.size == (800, 720), f"ukuran {im.size}, harusnya (800, 720)"
+        assert im.size == (1080, 900), f"ukuran {im.size}, harusnya (1080, 900)"
+        assert im.width >= 1000, "gambar harus lebar minimal 1000px"
 
     def test_warna_badge_terpakai(self):
         """Level indikator pakai warna TradingView: biru = BB, oranye =
@@ -173,3 +178,38 @@ class TestHeaderFormat:
         import services.chart_service as cs
         src = open(cs.__file__, encoding='utf-8').read()
         assert '@ochobot' in src
+
+    def test_badge_indicative_data_ada(self):
+        """Badge 'Indicative data' - data kita bukan real-time, jadi
+        honestly orang tahu."""
+        import services.chart_service as cs
+        src = open(cs.__file__, encoding='utf-8').read()
+        assert 'Indicative data' in src
+        assert 'indicative_bg' in cs.THEME
+        assert 'indicative_fg' in cs.THEME
+
+    def test_garis_indikator_tebal(self):
+        """Garis RSI/MACD/BB harus tebal - di HP garis tipis hilang."""
+        import services.chart_service as cs
+        src = open(cs.__file__, encoding='utf-8').read()
+        # Garis RSI 1.8, MACD 1.6, BB 1.3 - semua di atas 1.0.
+        assert "linewidth=1.8" in src
+        assert "linewidth=1.6" in src
+        assert "linewidth=1.3" in src
+
+    def test_vpvr_lebih_banyak_level(self):
+        """Volume profile dibikin lebih halus dari 24 level TradingView.
+
+        Kalau levelnya kasar, banyak level kosong dan profilnya terlihat
+        bolong.
+        """
+        from services.chart_service import VP_BINS
+        assert VP_BINS >= 32, f"VP_BINS {VP_BINS} terlalu kasar"
+
+    def test_grid_tradingview(self):
+        """Garis horizontal tipis, vertikal putus-putus."""
+        import services.chart_service as cs
+        src = open(cs.__file__, encoding='utf-8').read()
+        assert "axis='y'" in src
+        assert "axis='x'" in src
+        assert '(0, (1, 4))' in src

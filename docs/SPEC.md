@@ -677,22 +677,22 @@ dan alert-nya jadi palsu.
 di dalam chat Telegram. Tombol **📊 Chart** di hasil `/analisa` memanggil
 command yang sama.
 
-Tampilannya meniru widget "Advanced Chart" TradingView (800x720 px):
+Tampilannya meniru widget "Advanced Chart" TradingView (1080x900 px):
 
 ```
 ┌───────────────────────────────────────────────┬────────┐
-│ BTC · 1h · Crypto                    ●        │        │
-│ O59.180.31 H59.224.39 L59.076.79 C59.177.67  │        │
-│ BB 20 2   59.346.15  59.729.03  58.963.26    │        │
-│ VPVR Number Of Rows 24 Up/Down 70  22.219B ...│        │
+│ BTC · 1h · Crypto  ●  [Indicative data]        │        │
+│ O59.189.65 H59.343.61 L59.185.88 C59.273.63   │        │
+│ BB 20 2   59.325.79  59.674.54  58.977.04    │        │
+│ VPVR Number Of Rows 48 Up/Down 70  22.499B ...│        │
 ├───────────────────────────────────────────────┤ harga  │
 │ candlestick + BB + MA, dengan VPVR sebagai   │  ┤     │
 │ overlay di kanan (kuning = bar naik,          │ badge │
 │ biru muda = bar turun)                        │  ┤     │
 ├───────────────────────────────────────────────┴────────┤
-│ RSI 14 SMA 14  39.10   (fill lavender, badge ungu)     │
+│ RSI 14 SMA 14  42.02   (fill lavender, badge ungu)     │
 ├─────────────────────────────────────────────────────────┤
-│ MACD 12 26 close 9  +26.96 -195.1 -222.0  (badge kanan)│
+│ MACD 12 26 close 9  +30.03 -184.4 -214.5  (badge kanan)│
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -702,20 +702,32 @@ Detail yang ditiru:
   bursa (+ titik hijau), lalu OHLC, lalu Bollinger Band, lalu VPVR.
   Warna angka OHLC mengikuti arah bar terakhir (merah kalau turun).
   Baris BB urut **basis (oranye), atas (biru), bawah (biru)**.
+- **Badge "Indicative data"** di header. Data kita dari Yahoo
+  (closing/tertunda), jadi badge ini jujur soal asal data - bukan
+  real-time seperti TradingView.
 - **VPVR** digambar sebagai overlay di panel harga, tumbuh dari tepi
   kanan ke kiri - tiap level harga dipisah jadi volume bar naik (kuning)
   dan volume bar turun (biru muda). Panel RSI/MACD tetap memakai lebar
-  penuh.
+  penuh. Levelnya 48 (TradingView 24) supaya profilnya tidak terlihat
+  bolong - makin halus, makin jelas.
 - **Skala harga di kanan** dengan badge berwarna: biru = BB atas/bawah,
   oranye = basis, merah = harga terakhir, abu = close sebelumnya. Badge
   yang tumpang tindih disorhkan (TradingView juga begitu) supaya close
   terakhir dan close sebelumnya tetap terbaca dua-duanya.
 - **Sumbu waktu** di jam bulat dengan nomor hari saat tanggalnya berganti
   (`25, 06:00, 12:00, 18:00, 26, ...`).
+- **Grid** TradingView: garis horizontal tipis, garis vertikal
+  putus-putus.
+
+Karena chart ini dibaca di layar HP, ukurannya **1080x900 px** (bukan
+800x720) dan garis indikatornya tebal (RSI 1.8, MACD 1.6, BB 1.3) -
+di ukuran kecil garis tipisnya hilang sama sekali. Panel RSI dan MACD
+juga diberi ruang lebih supaya nilai dan bentuknya kebaca.
 
 Indikator dihitung dengan fungsi yang **sama** dengan mesin sinyal
 (`utils/indicators.py`), jadi angka di chart sama dengan yang dipakai
-bot menghitung TP/SL.
+bot menghitung TP/SL - dan karena datanya sama, harga di chart cocok
+dengan harga di pesan sinyal.
 
 Render matplotlib + request Yahoo jalan di `asyncio.to_thread` - kalau
 inline, event loop bot tertahan selama render.

@@ -44,7 +44,8 @@ logger = logging.getLogger(__name__)
 THEME = {
     'bg': '#FFFFFF',
     'panel': '#FFFFFF',
-    'grid': '#EEF1F6',
+    'grid': '#E7EAF0',
+    'grid_soft': '#F1F3F8',
     'text': '#131722',
     'muted': '#787B86',
     'border': '#D9DEE7',
@@ -54,7 +55,7 @@ THEME = {
     'bb_fill': '#2962FF',
     'ma': '#FF9800',
     'rsi': '#7C4DFF',
-    'rsi_fill': '#EDE7FF',
+    'rsi_fill': '#E4DAFF',
     'macd': '#2962FF',
     'macd_signal': '#FF9800',
     # Volume profile: kuning = volume bar naik, biru muda = bar turun.
@@ -64,17 +65,26 @@ THEME = {
     'badge_last': '#EF5350',
     'badge_prev': '#787B86',
     'watermark': '#9DB4D4',
+    # Badge "Indicative data" - data kita dari Yahoo (closing/tertunda),
+    # jadi bukan real-time TradingView. Badge ini jujur soal itu.
+    'indicative_bg': '#FDE7E9',
+    'indicative_fg': '#C23645',
 }
 
 # Jumlah level harga untuk volume profile, dan berapa persen volume yang
 # dianggap "value area" (area di sekitar POC tempat harga dwells).
-VP_BINS = 24
+#
+# Level-nya dibikin lebih banyak dari 24 (jumlah bar di TradingView) supaya
+# volumenya menyebar ke lebih banyak level harga - kalau level terlalu
+# kasar, banyak level kosong dan profilnya terlihat bolong.
+VP_BINS = 48
 VP_VALUE_AREA = 0.70
 
-# Lebar kolom untuk gambar (px). Telegram compressing foto, jadi jangan
-# terlalu kecil - teks header jadi tidak terbaca.
-DEFAULT_WIDTH = 800
-DEFAULT_HEIGHT = 720
+# Lebar kolom untuk gambar (px). Telegram compressing foto dan zooming di
+# layar HP, jadi gambar harus besar dan teksnya besar - chart 800px
+# terlalu kecil dibaca di HP.
+DEFAULT_WIDTH = 1080
+DEFAULT_HEIGHT = 900
 
 # Area gambar. Kolom kanan dikasih ruang khusus untuk skala harga +
 # badge - di TradingView label harga ada di luar area plot.
@@ -314,7 +324,7 @@ class ChartService:
     def get_mpl_config():
         """Configure matplotlib for the light TradingView-like theme"""
         matplotlib.rcParams['font.family'] = 'DejaVu Sans'
-        matplotlib.rcParams['font.size'] = 9
+        matplotlib.rcParams['font.size'] = 11
         matplotlib.rcParams['figure.facecolor'] = THEME['bg']
         matplotlib.rcParams['axes.facecolor'] = THEME['panel']
         matplotlib.rcParams['axes.edgecolor'] = THEME['border']
@@ -323,7 +333,7 @@ class ChartService:
         matplotlib.rcParams['ytick.color'] = THEME['muted']
         matplotlib.rcParams['text.color'] = THEME['text']
         matplotlib.rcParams['grid.color'] = THEME['grid']
-        matplotlib.rcParams['grid.alpha'] = 0.9
+        matplotlib.rcParams['grid.alpha'] = 1.0
         matplotlib.rcParams['axes.spines.top'] = False
         matplotlib.rcParams['axes.spines.right'] = False
         matplotlib.rcParams['axes.spines.left'] = False
@@ -335,14 +345,16 @@ class ChartService:
 
     @staticmethod
     def _style_axis(ax, show_x: bool = False, right_axis: bool = True):
-        """Grid tipis, tanpa border atas - gaya TradingView."""
+        """Grid TradingView: garis horizontal tipis, garis vertikal putus-putus."""
         ax.set_facecolor(THEME['panel'])
-        ax.grid(True, color=THEME['grid'], linewidth=0.8, alpha=0.9)
+        ax.grid(True, axis='y', color=THEME['grid'], linewidth=0.9, alpha=1.0)
+        ax.grid(True, axis='x', color=THEME['grid_soft'], linewidth=0.9,
+               linestyle=(0, (1, 4)), alpha=1.0)
         ax.set_axisbelow(True)
         for side in ('top', 'right', 'left'):
             ax.spines[side].set_visible(False)
         ax.spines['bottom'].set_color(THEME['border'])
-        ax.tick_params(colors=THEME['muted'], labelsize=8,
+        ax.tick_params(colors=THEME['muted'], labelsize=10,
                        labelbottom=show_x, length=0)
         if not show_x:
             ax.tick_params(labelbottom=False)
@@ -364,16 +376,16 @@ class ChartService:
         lows = df['Low'].to_numpy(dtype=float)
         colors = np.where(closes >= opens, THEME['up'], THEME['down'])
 
-        ax.vlines(x, lows, highs, color=colors, linewidth=0.8)
+        ax.vlines(x, lows, highs, color=colors, linewidth=1.0)
         height = np.abs(closes - opens)
         bottom = np.minimum(opens, closes)
         # Body candle yang tinggi banget (gap kecil) tetap harus kelihatan.
         ax.bar(x, np.maximum(height, 0.0), bottom=bottom, color=colors,
-               width=0.62, edgecolor=colors, linewidth=0.4)
+               width=0.66, edgecolor=colors, linewidth=0.5)
         return x
 
     @classmethod
-    def _header_row(cls, ax, items, y, fontsize=9):
+    def _header_row(cls, ax, items, y, fontsize=11):
         """Susun satu baris header.
 
         `items` = daftar (label, nilai, warna). Posisi item berikutnya
@@ -381,10 +393,10 @@ class ChartService:
         jadi angka panjang (coin subunit dengan 8 desimal) tidak
         bertumpuk dengan angka berikutnya.
         """
-        # Perkiraan lebar satu karakter DejaVu Sans 9pt, dalam satuan lebar
-        # sumbu header. 9pt = 12,5px di dpi 100, lebar karakter ~0,64em ->
-        # ~8px; sumbu header ~780px -> 0,010 per karakter.
-        char_w = 0.0102
+        # Lebar satu karakter dihitung dari ukuran font dan lebar sumbu
+        # sungguhan - kalau dikasih angka tetap, header jadi berantakan
+        # begitu ukuran gambarnya diubah.
+        char_w = cls._char_width(ax, fontsize)
         x = 0.0
         for label, value, color in items:
             if label:
@@ -405,16 +417,26 @@ class ChartService:
             '-USDT', '')
         exchange = _exchange_label(ticker)
         title = f"{symbol} · {interval} · {exchange}"
-        ax.text(0.0, 0.95, title, fontsize=11.5, color=THEME['text'],
+        ax.text(0.0, 0.96, title, fontsize=14, color=THEME['text'],
                 va='top', ha='left', transform=tr)
 
         # Titik hijau penanda koneksi, menempel di kanan judul.
-        char_w = 0.0102
-        dot_x = len(title) * char_w + 0.028
-        ax.plot([dot_x], [0.80], marker='o', markersize=14,
+        char_w = cls._char_width(ax, 14)
+        dot_x = len(title) * char_w + 0.022
+        ax.plot([dot_x], [0.78], marker='o', markersize=15,
                 color=THEME['up'], alpha=0.18, transform=tr, clip_on=False)
-        ax.plot([dot_x], [0.80], marker='o', markersize=6.5,
+        ax.plot([dot_x], [0.78], marker='o', markersize=7,
                 color=THEME['up'], transform=tr, clip_on=False)
+
+        # Badge "Indicative data" - TradingView menandai datanya yang bukan
+        # real-time. Data kita dari Yahoo (closing/tertunda), jadi badge
+        # ini jujur soal asal data, bukan hiasan.
+        ax.text(dot_x + 0.022, 0.79, ' Indicative data ', fontsize=10,
+                color=THEME['indicative_fg'], va='center', ha='left',
+                transform=tr, clip_on=False,
+                bbox=dict(boxstyle='round,pad=0.32',
+                          facecolor=THEME['indicative_bg'],
+                          edgecolor='#F3C6CB', linewidth=0.8))
 
         o = float(df['Open'].iloc[-1])
         h = float(df['High'].iloc[-1])
@@ -437,7 +459,7 @@ class ChartService:
             (' C', _fmt_price(c, crypto, dec), up_color),
             ('  ', _fmt_signed(change, dec), up_color),
             (f" ({pct:+.2f}%)", '', up_color),
-        ], 0.66)
+        ], 0.60)
 
         # Baris Bollinger Band: basis dulu (warna MA), lalu atas dan bawah
         # (warna band) - urutan TradingView.
@@ -446,7 +468,7 @@ class ChartService:
              THEME['ma']),
             (' ', _fmt_price(bb['upper'].iloc[-1], crypto, dec), THEME['bb']),
             (' ', _fmt_price(bb['lower'].iloc[-1], crypto, dec), THEME['bb']),
-        ], 0.44)
+        ], 0.38)
 
         if vp:
             cls._header_row(ax, [
@@ -455,7 +477,7 @@ class ChartService:
                 (' ', _fmt_volume(vp['up_vol']), THEME['bb']),
                 (' ', _fmt_volume(vp['down_vol']), THEME['ma']),
                 (' ', _fmt_volume(vp['total']), THEME['text']),
-            ], 0.22)
+            ], 0.16)
 
         return {'rsi': rsi, 'macd': macd, 'dec': dec}
 
@@ -476,7 +498,10 @@ class ChartService:
         vol_up = vp['vol_up']
         vol_down = vp['vol_down']
         peak = float(vol.max()) or 1.0
-        heights = (centers[1] - centers[0]) * 0.85 if len(centers) > 1 else 1.0
+        # Bar dibuat tinggi hampir penuh ruang levelnya supaya profilnya
+        # kelihatan padat - kalau ada celah, bentuknya jadi bolong dan
+        # tidak mirip TradingView.
+        heights = (centers[1] - centers[0]) * 0.95 if len(centers) > 1 else 1.0
 
         right = n_bars - 0.5
         total_width = n_bars * frac
@@ -496,6 +521,20 @@ class ChartService:
     def _scale_x() -> float:
         """Koordinat sumbu-x untuk tepi kanan strip skala harga."""
         return (FIG_SCALE_RIGHT - FIG_LEFT) / (FIG_RIGHT - FIG_LEFT)
+
+    @staticmethod
+    def _char_width(ax, fontsize: float) -> float:
+        """Lebar satu karakter dalam satuan lebar sumbu.
+
+        Dihitung dari ukuran font dan lebar sumbu sungguhan, jadi
+        header tetap rapi kalau ukuran gambarnya diubah.
+        """
+        fig = ax.get_figure()
+        ax_w_px = fig.get_figwidth() * fig.dpi * ax.get_position().width
+        if not ax_w_px:
+            return 0.01
+        char_px = fontsize * 0.64 * fig.dpi / 72.0
+        return float(char_px / ax_w_px)
 
     @staticmethod
     def _time_ticks(df: pd.DataFrame, max_ticks: int = 20):
@@ -572,7 +611,7 @@ class ChartService:
             if lo <= t <= hi and round(float(t), 8) not in dipakai:
                 ax.text(scale_x, t, _trim_zeros(_fmt_price(t, crypto, dec)),
                         transform=ax.get_yaxis_transform(),
-                        fontsize=8, color=THEME['text'],
+                        fontsize=10, color=THEME['text'],
                         va='center', ha='right', clip_on=False)
 
         # Badge: kotak warna dengan angka putih di dalamnya.
@@ -586,7 +625,7 @@ class ChartService:
             ax.text(scale_x, posisi,
                     f" {_trim_zeros(_fmt_price(harga, crypto, dec))} ",
                     transform=ax.get_yaxis_transform(),
-                    fontsize=8, color='#FFFFFF', va='center', ha='right',
+                    fontsize=10, color='#FFFFFF', va='center', ha='right',
                     clip_on=False,
                     bbox=dict(boxstyle='square,pad=0.22', facecolor=warna,
                               edgecolor='none'), zorder=5)
@@ -607,10 +646,37 @@ class ChartService:
         prev = -1e9
         for frac, v, w in urut:
             frac = max(frac, prev + min_gap)
-            out.append((v, w, lo + frac * (hi - lo)))
+            out.append((v, w, frac))
             prev = frac
-        return out
+        # Kalau badge terdorong keluar panel (mis. nilai signal di dasar
+        # sumbu MACD), geser semuanya supaya tidak ada yang terpotong.
+        geser = 0.0
+        if out and out[-1][2] > 1.0:
+            geser = out[-1][2] - 1.0
+        elif out and out[0][2] < 0.0:
+            geser = -out[0][2]
+        return [(v, w, lo + (frac - geser) * (hi - lo)) for v, w, frac in out]
 
+
+    @staticmethod
+    def _hide_colliding_ticks(ax, values, span_frac: float = 0.09):
+        """Hapus tick sumbu yang ketabrakan badge.
+
+        Badge nilai (ungu di RSI, berwarna di MACD) menimpa label scale
+        yang berada di posisi sama - hasilnya angka|scale-nya bercampur
+        dan tidak terbaca. Tick-nya dihapus supaya bersih; garis grid di
+        level itu tertutup badge anyway.
+        """
+        lo, hi = ax.get_ylim()
+        span = (hi - lo) or 1.0
+        ticks = list(ax.get_yticks())
+        if not ticks:
+            return
+        keep = [t for t in ticks
+                if not any(abs(float(t) - _num(x)) < span * span_frac
+                           for x in values)]
+        if len(keep) != len(ticks):
+            ax.set_yticks(keep)
 
     @classmethod
     def _draw_rsi(cls, ax, rsi_series, df: pd.DataFrame):
@@ -630,23 +696,26 @@ class ChartService:
         filled = np.where(np.isnan(values), np.nan, values)
         ax.fill_between(x, filled, lo, color=THEME['rsi_fill'],
                         linewidth=0, zorder=1)
-        ax.axhline(70, color=THEME['muted'], linewidth=0.7, linestyle='--',
-                   alpha=0.8)
-        ax.axhline(30, color=THEME['muted'], linewidth=0.7, linestyle='--',
-                   alpha=0.8)
-        ax.plot(x, values, color=THEME['rsi'], linewidth=1.1, zorder=3)
+        ax.axhline(70, color=THEME['muted'], linewidth=1.0, linestyle='--',
+                   alpha=0.9)
+        ax.axhline(30, color=THEME['muted'], linewidth=1.0, linestyle='--',
+                   alpha=0.9)
+        # Garis RSI harus tebal - di layar HP garis tipis jadi tak
+        # kelihatan sama sekali.
+        ax.plot(x, values, color=THEME['rsi'], linewidth=1.8, zorder=3)
 
         last = values[-1] if len(values) else 50.0
         if last != last:
             last = 50.0
         cls._header_row(ax, [
             ('RSI 14 SMA 14 ', f"{last:.2f}", THEME['rsi']),
-        ], 0.97)
+        ], 0.96, fontsize=12)
 
         # Badge nilai RSI di kanan, sama seperti TradingView.
         scale_x = cls._scale_x()
+        cls._hide_colliding_ticks(ax, [last])
         ax.text(scale_x, last, f" {last:.2f} ",
-                transform=ax.get_yaxis_transform(), fontsize=8,
+                transform=ax.get_yaxis_transform(), fontsize=10,
                 color='#FFFFFF', va='center', ha='right', clip_on=False,
                 bbox=dict(boxstyle='square,pad=0.22', facecolor=THEME['rsi'],
                           edgecolor='none'), zorder=5)
@@ -675,13 +744,15 @@ class ChartService:
                 continue
             alpha = min(1.0, abs(h) / peak) * 0.85 + 0.15
             color = THEME['up'] if h >= 0 else THEME['down']
-            ax.bar(i, h, width=0.62, color=color, alpha=alpha,
+            ax.bar(i, h, width=0.7, color=color, alpha=alpha,
                    linewidth=0, zorder=2)
 
-        ax.plot(x, macd_line, color=THEME['macd'], linewidth=1.0, zorder=3)
-        ax.plot(x, signal_line, color=THEME['macd_signal'], linewidth=1.0,
+        # Garis MACD + signal harus tebal, sama seperti RSI - kalau tipis
+        # di layar HP keduanya jadi tak terbaca.
+        ax.plot(x, macd_line, color=THEME['macd'], linewidth=1.6, zorder=3)
+        ax.plot(x, signal_line, color=THEME['macd_signal'], linewidth=1.6,
                 zorder=3)
-        ax.axhline(0, color=THEME['muted'], linewidth=0.6, alpha=0.6)
+        ax.axhline(0, color=THEME['muted'], linewidth=0.9, alpha=0.7)
 
         def _fmt(v):
             if v != v:
@@ -707,7 +778,7 @@ class ChartService:
             ('MACD 12 26 close 9 ', _fmt(last_hist), hist_color),
             (' ', _fmt(last_macd), THEME['macd']),
             (' ', _fmt(last_signal), THEME['macd_signal']),
-        ], 0.97)
+        ], 0.96, fontsize=12)
 
         # Badge nilai di kanan, urut dari nilai tertinggi.
         scale_x = cls._scale_x()
@@ -718,9 +789,10 @@ class ChartService:
             (last_hist, hist_color),
         ]
         for value, warna, posisi in cls._spread(badges, lo_ax, hi_ax,
-                                                min_gap=0.055):
+                                                min_gap=0.085):
+            cls._hide_colliding_ticks(ax, [posisi])
             ax.text(scale_x, posisi, f" {_fmt_abs(value)} ",
-                    transform=ax.get_yaxis_transform(), fontsize=8,
+                    transform=ax.get_yaxis_transform(), fontsize=10,
                     color='#FFFFFF', va='center', ha='right', clip_on=False,
                     bbox=dict(boxstyle='square,pad=0.22', facecolor=warna,
                               edgecolor='none'), zorder=5)
@@ -781,8 +853,11 @@ class ChartService:
                              facecolor=THEME['bg'])
             outer = fig.add_gridspec(
                 4, 1,
-                height_ratios=[0.95, 3.5, 1.85, 2.05],
-                left=FIG_LEFT, right=FIG_RIGHT, top=0.985, bottom=0.075,
+                # Panel RSI dan MACD diberi tinggi lebih besar - di HP
+                # panelnya cuma-seller kalau terlalu pipit, jadi garis
+                # dan nilainya tidak kebaca.
+                height_ratios=[1.35, 3.3, 2.1, 2.3],
+                left=FIG_LEFT, right=FIG_RIGHT, top=0.985, bottom=0.065,
                 hspace=0.10)
 
             ax_head = fig.add_subplot(outer[0, 0])
@@ -805,29 +880,31 @@ class ChartService:
             ax_price.set_ylim(lo - pad, hi + pad)
 
             if 'bb' in indicators:
-                ax_price.plot(x, bb['upper'], color=THEME['bb'], linewidth=0.9)
+                # Garis band tebal + garis tengah putus-putus, seperti
+                # TradingView - di HP garis tipis jadi tak terlihat.
+                ax_price.plot(x, bb['upper'], color=THEME['bb'], linewidth=1.3)
                 ax_price.plot(x, bb['middle'], color=THEME['bb'],
-                              linewidth=0.7, linestyle=':', alpha=0.8)
-                ax_price.plot(x, bb['lower'], color=THEME['bb'], linewidth=0.9)
+                              linewidth=1.0, linestyle=':', alpha=0.85)
+                ax_price.plot(x, bb['lower'], color=THEME['bb'], linewidth=1.3)
                 ax_price.fill_between(x, bb['lower'], bb['upper'],
-                                      color=THEME['bb_fill'], alpha=0.07)
+                                      color=THEME['bb_fill'], alpha=0.10)
 
             if 'ma' in indicators:
-                ax_price.plot(x, ma, color=THEME['ma'], linewidth=1.1)
+                ax_price.plot(x, ma, color=THEME['ma'], linewidth=1.7)
 
             # Garis POC + area value, digambar di panel harga
             if vp:
                 ax_price.axhline(y=vp['poc'], color=THEME['vp_poc'],
-                                 linewidth=0.9, linestyle='--', alpha=0.85)
+                                 linewidth=1.1, linestyle='--', alpha=0.9)
                 ax_price.axhspan(vp['va_low'], vp['va_high'],
-                                 color=THEME['vp_poc'], alpha=0.05,
+                                 color=THEME['vp_poc'], alpha=0.06,
                                  linewidth=0)
 
             self._style_axis(ax_price, right_axis=False)
 
             # Watermark di tengah panel harga.
             ax_price.text(0.5, 0.55, '@ochobot', transform=ax_price.transAxes,
-                          fontsize=11, color=THEME['watermark'], ha='center',
+                          fontsize=13, color=THEME['watermark'], ha='center',
                           va='center', zorder=1)
 
             if vp:
@@ -841,7 +918,7 @@ class ChartService:
             # Garis harga terakhir (merah solid) - TradingView selalu
             # menggambar garis ini.
             ax_price.axhline(y=last_close, color=THEME['badge_last'],
-                             linewidth=1.0, zorder=4)
+                             linewidth=1.4, zorder=4)
 
             # Badge skala harga: level indikator diberi warna, harga
             # terakhir merah, close sebelumnya abu-abu.
