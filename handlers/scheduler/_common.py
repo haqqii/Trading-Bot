@@ -13,6 +13,7 @@ Includes:
 """
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, cast
 
@@ -344,6 +345,50 @@ def _remove_signal(key: str):
         logger.debug(f"Signal removed from storage: {key}")
 
 
+# Penomoran untuk key sinyal. Dipakai supaya dua sinyal yang dibuat di
+# detik yang sama tetap punya key berbeda.
+_signal_seq = 0
+
+
+def make_signal_key(prefix: str, ticker: str, user_id: str,
+                    timeframe: str) -> str:
+    """Key sinyal yang unik untuk tiap instances sinyal.
+
+    Format: {prefix}_{ticker}_{user_id}_{timeframe}_{stamp}_{urut}
+
+    Dulu key-nya cuma prefix+ticker+user, jadi satu aset cuma punya satu
+    baris di DB. Sinyal berikutnya untuk aset yang sama menimpa baris itu
+    (INSERT OR REPLACE) - riwayat TP/SL, harga exit, dan jam TP-nya
+    hilang. Di DB produksi 83% baris history hilang karena itu.
+
+    Timeframe ikut masuk key supaya ganti timeframe tidak menimpa sinyal
+    yang lama. Urut + timestamp supaya dua sinyal untuk aset dan timeframe
+    yang sama tetap terpisah.
+    """
+    global _signal_seq
+    _signal_seq += 1
+    stamp = int(time.time() * 1000)
+    return f"{prefix}_{ticker}_{user_id}_{timeframe}_{stamp}_{_signal_seq}"
+
+
+def find_active_position(signals: dict[str, dict[str, Any]],
+                         user_id: str, ticker: str) -> tuple[str, dict] | None:
+    """Sinyal yang masih dipantau untuk satu ticker + user, timeframe apa pun.
+
+    Dipakai sebelum membuat sinyal baru: kalau masih ada posisi hidup untuk
+    aset yang sama, posisi lama ditutup (dicatat, bukan dihapus) supaya
+    tracker tetap cuma punya satu posisi per aset - dan riwayat posisi
+    lamanya tetap ada.
+    """
+    for key, sig in signals.items():
+        if sig.get('ticker_raw') != ticker:
+            continue
+        if str(sig.get('user_id')) != str(user_id):
+            continue
+        return key, sig
+    return None
+
+
 # --- Anti-duplicate sinyal ---------------------------------------------------
 # Satu aset yang skornya tinggi akan lolos scan tiap 15 menit. Kalau tidak
 # ada filter, user menerima "beli lagi" untuk ticker yang sama berulang-ulang
@@ -408,10 +453,10 @@ def parse_db_timestamp(value: Any) -> datetime | None:
 
 
 def signal_in_cooldown(now: datetime, db_rows: dict[str, dict[str, Any]],
-                        signal_key: str, timeframe: str, direction: str,
-                        current_price: float,
+                        ticker: str, user_id: str, timeframe: str,
+                        direction: str, current_price: float,
                         any_direction: bool = False) -> bool:
-    """True kalau sinyal untuk `signal_key` sudah dikirim dan masih cooldown.
+    """True kalau sinyal untuk ticker+user ini sudah dikirim dan masih cooldown.
 
     Sumbernya baris tabel `signals`: baris itu tetap ada setelah sinyal
     ditutup (SL/TP3) dan setelah bot restart, jadi cooldown tidak hilang
@@ -419,12 +464,18 @@ def signal_in_cooldown(now: datetime, db_rows: dict[str, dict[str, Any]],
 
     `db_rows` = hasil `db.get_all_signals()` (ambil sekali per scan).
 
+    Baris dicari lewat ISI (ticker + user + timeframe), bukan lewat kunci
+    dict-nya: tiap sinyal sekarang punya barisnya sendiri, jadi satu aset
+    bisa punya beberapa baris riwayat. Yang dipakai adalah baris TERBARU
+    untuk kombinasi itu - sama seperti sebelumnya, saat satu aset cuma
+    punya satu baris.
+
     `any_direction=True` membuat arah diabaikan. Tanpa itu, satu baris DB
     per (ticker, user) yang arahnya berubah menimpa riwayat cooldown arah
     sebelumnya - hasilnya user bisa dapat rekomendasi berlawanan untuk koin
     yang sama (BUY lalu SELL) beberapa menit kemudian.
     """
-    row = db_rows.get(signal_key)
+    row = _latest_db_row(db_rows, ticker, user_id, timeframe)
     if not row:
         return False
 
@@ -454,6 +505,29 @@ def signal_in_cooldown(now: datetime, db_rows: dict[str, dict[str, Any]],
         change = abs(current_price - last_entry) / last_entry
         return change <= SIGNAL_PRICE_CHANGE_THRESHOLD
     return False
+
+
+def _latest_db_row(db_rows: dict[str, dict[str, Any]], ticker: str,
+                   user_id: str, timeframe: str) -> dict | None:
+    """Baris terbaru untuk (ticker, user, timeframe) dari db.get_all_signals()."""
+    best = None
+    best_at = None
+    for row in db_rows.values():
+        if str(row.get('ticker') or '').upper() != str(ticker).upper():
+            continue
+        extra = row.get('extra_data') or {}
+        if str(extra.get('user_id')) != str(user_id):
+            continue
+        row_tf = str(extra.get('timeframe', ''))
+        if row_tf and row_tf != str(timeframe):
+            continue
+        created = parse_db_timestamp(row.get('created_at'))
+        if created is None:
+            continue
+        if best_at is None or created > best_at:
+            best = row
+            best_at = created
+    return best
 
 
 # Quality base for reliability scoring
@@ -612,8 +686,8 @@ def cleanup_old_signals():
         """True kalau sinyal boleh dibuang karena umur."""
         signal_time = _signal_datetime(sig.get('time'), now)
         if _signal_finished(sig):
-            return signal_time.timestamp() < cutoff_time
-        return signal_time.timestamp() < open_cutoff_time
+            return bool(signal_time.timestamp() < cutoff_time)
+        return bool(signal_time.timestamp() < open_cutoff_time)
 
     # Separate by type
     stock_signals = {k: v for k, v in signals.items() if v.get('type') == 'stock'}

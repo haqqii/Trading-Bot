@@ -122,7 +122,7 @@ def fake_stock_signal(signal='BUY', entry=100.0):
 
 
 def db_row(key, ticker, price, created_at, direction='LONG',
-           timeframe='240', outcome='open'):
+           timeframe='240', outcome='open', user_id='1'):
     """Bentuk baris tabel `signals` seperti yang dikembalikan db.get_all_signals()."""
     return {
         'key': key,
@@ -132,7 +132,8 @@ def db_row(key, ticker, price, created_at, direction='LONG',
         'price': price,
         'outcome': outcome,
         'created_at': created_at,
-        'extra_data': {'direction': direction, 'timeframe': timeframe},
+        'extra_data': {'direction': direction, 'timeframe': timeframe,
+                       'user_id': user_id},
     }
 
 
@@ -427,7 +428,7 @@ class TestCooldownHelpers:
         from handlers.scheduler._common import signal_in_cooldown
 
         assert signal_in_cooldown(
-            NOW, {}, 'CRYPTO_BDX-USD_1', '240', 'LONG', 100.0) is False
+            NOW, {}, 'BDX-USD', '1', '240', 'LONG', 100.0) is False
 
     def test_recent_signal_is_in_cooldown(self):
         """Sinyal yang dikirim 8 menit lalu masih dalam cooldown."""
@@ -437,7 +438,7 @@ class TestCooldownHelpers:
             'CRYPTO_BDX-USD_1', 'BDX-USD', 100.0, '2026-10-25 10:00:00')}
 
         assert signal_in_cooldown(
-            NOW, rows, 'CRYPTO_BDX-USD_1', '240', 'LONG', 100.0) is True
+            NOW, rows, 'BDX-USD', '1', '240', 'LONG', 100.0) is True
 
     def test_old_signal_without_price_move_stays_blocked(self):
         """Lebih dari 24 jam, tapi harga tidak bergerak -> tetap diblokir."""
@@ -447,7 +448,7 @@ class TestCooldownHelpers:
             'CRYPTO_BDX-USD_1', 'BDX-USD', 100.0, '2026-10-23 10:00:00')}
 
         assert signal_in_cooldown(
-            NOW, rows, 'CRYPTO_BDX-USD_1', '240', 'LONG', 101.0) is True
+            NOW, rows, 'BDX-USD', '1', '240', 'LONG', 101.0) is True
 
     def test_old_signal_with_price_move_is_allowed(self):
         """Lebih dari 24 jam DAN harga bergerak > 5% -> boleh kirim lagi."""
@@ -457,7 +458,7 @@ class TestCooldownHelpers:
             'CRYPTO_BDX-USD_1', 'BDX-USD', 100.0, '2026-10-23 10:00:00')}
 
         assert signal_in_cooldown(
-            NOW, rows, 'CRYPTO_BDX-USD_1', '240', 'LONG', 110.0) is False
+            NOW, rows, 'BDX-USD', '1', '240', 'LONG', 110.0) is False
 
     def test_other_timeframe_is_not_blocked(self):
         """Sinyal timeframe lain tidak memblokir timeframe ini."""
@@ -468,7 +469,7 @@ class TestCooldownHelpers:
             timeframe='60')}
 
         assert signal_in_cooldown(
-            NOW, rows, 'CRYPTO_BDX-USD_1', '240', 'LONG', 100.0) is False
+            NOW, rows, 'BDX-USD', '1', '240', 'LONG', 100.0) is False
 
     def test_opposite_direction_blocked_when_direction_ignored(self):
         """Arah berlawanan tetap diblokir kalau arah diabaikan."""
@@ -480,10 +481,10 @@ class TestCooldownHelpers:
 
         # Default (arah ikut dibandingkan): SELL tidak diblokir BUY.
         assert signal_in_cooldown(
-            NOW, rows, 'CRYPTO_BDX-USD_1', '240', 'LONG', 100.0) is False
+            NOW, rows, 'BDX-USD', '1', '240', 'LONG', 100.0) is False
         # Arah diabaikan: ini diblokir.
         assert signal_in_cooldown(
-            NOW, rows, 'CRYPTO_BDX-USD_1', '240', 'LONG', 100.0,
+            NOW, rows, 'BDX-USD', '1', '240', 'LONG', 100.0,
             any_direction=True) is True
 
     def test_find_user_signal_ignoring_direction(self):

@@ -34,8 +34,11 @@ async def stats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
         lines = []
         lines.append(f"{emoji} *{label}*")
+        sup = s.get('superseded_count', 0)
         lines.append(f"   📊 Total: {total} sinyal | {closed} closed | "
                      f"{open_n} belum selesai")
+        if sup:
+            lines.append(f"   🔄 Digantikan sinyal baru: {sup}")
         if closed > 0:
             bar = fmt_bar(wr, 100)
             lines.append(f"   {bar} Win Rate: {wr}%")

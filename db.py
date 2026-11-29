@@ -104,6 +104,31 @@ class Database:
             result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             logger.debug(f"WAL checkpoint: frames={result[0]}, checkpointed={result[1]}")
 
+    def prune_signal_history(self, keep_days: int = 90) -> int:
+        """Hapus baris sinyal lama yang sudah tutup.
+
+        Tiap sinyal sekarang punya barisnya sendiri (bukan satu baris per
+        aset), jadi tabel `signals` tumbuh terus - dulu tidak, karena
+        sinyal baru menimpa baris lama. Baris yang sudah tutup dan sudah
+        lebih dari `keep_days` dihapus; baris yang masih dipantau
+        ('open'/'tp1'/'tp2') tidak boleh disentuh, karena job TP/SL masih
+        membacanya.
+
+        Return: jumlah baris yang dihapus.
+        """
+        self.initialize()
+        from datetime import datetime, timezone, timedelta
+        # Formatnya sama dengan CURRENT_TIMESTAMP SQLite ('YYYY-MM-DD
+        # HH:MM:SS', UTC) supaya perbandingan string-nya benar.
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)
+                  ).strftime('%Y-%m-%d %H:%M:%S')
+        with self._get_conn() as conn:
+            cursor = conn.execute(
+                "DELETE FROM signals WHERE outcome IS NOT NULL "
+                "AND outcome NOT IN ('open', 'tp1', 'tp2') "
+                "AND created_at < ?", (cutoff,))
+            return int(cursor.rowcount or 0)
+
     def vacuum(self):
         """Reclaim unused database pages.
 
@@ -287,6 +312,11 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_signals_ticker ON signals(ticker);
                 CREATE INDEX IF NOT EXISTS idx_signals_created ON signals(created_at);
+                -- Tiap sinyal punya barisnya sendiri (riwayat), jadi
+                -- queries yang memfilter per pasar jadi perlu index:
+                -- tanpa ini /stats scan seluruh tabel.
+                CREATE INDEX IF NOT EXISTS idx_signals_asset_type ON signals(asset_type);
+                CREATE INDEX IF NOT EXISTS idx_signals_outcome ON signals(outcome);
 
                 CREATE TABLE IF NOT EXISTS price_alerts (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -650,7 +680,9 @@ class Database:
 
         Args:
             key: Signal key (e.g. 'STOCK_BBCA')
-            outcome: 'open', 'tp1', 'tp2', 'tp3', 'sl', atau 'invalid'
+            outcome: 'open', 'tp1', 'tp2', 'tp3', 'sl', 'invalid', atau
+                'superseded' (posisi digantikan sinyal baru untuk aset
+                yang sama - dicatat, tidak dipantau lagi)
                 ('invalid' = sinyal ditutup tanpa notifikasi TP/SL: harga
                 entry tidak bisa dipercaya, atau user mematikan notifikasi
                 untuk sinyal short)
@@ -678,7 +710,9 @@ class Database:
                 'trailing': 'sl_hit_at',
             }
             col = col_map.get(outcome)
-            closed_at = hit_at if outcome in ('tp3', 'sl', 'beakeven', 'trailing', 'invalid') else None
+            closed_at = hit_at if outcome in ('tp3', 'sl', 'beakeven',
+                                             'trailing', 'invalid',
+                                             'superseded') else None
 
             if col:
                 conn.execute(
@@ -709,7 +743,19 @@ class Database:
         """Save or update an active signal for TP/SL tracking.
 
         Persists the signal to DB so it survives bot restarts.
-        Uses INSERT OR REPLACE to handle updates.
+
+        Tiap sinyal punya barisnya sendiri (key-nya unik per instances
+        sinyal, lihat ``make_signal_key``), jadi sinyal berikutnya untuk
+        aset yang sama TIDAK menghapus riwayat sinyal yang lama. Dulu
+        key-nya cuma prefix+ticker+user dan ditulis dengan
+        INSERT OR REPLACE - baris lama ikut hilang, lengkap dengan
+        outcome, jam TP/SL, dan harga exitnya. Di DB produksi 83% baris
+        history hilang karena itu.
+
+        Kalau key-nya sudah ada (sinyal yang sama disimpan ulang),
+        datanya diperbarui tapi outcome, jam TP, jam tutup, dan harga
+        exit TIDAK disentuh - progres TP/SL yang sudah tercatat tidak
+        boleh hilang.
 
         ``name`` disimpan terpisah supaya sinyal yang dipulihkan setelah
         restart masih menampilkan nama aset (mis. "Aerodrome Finance"), bukan
@@ -726,13 +772,26 @@ class Database:
 
         with self._get_conn() as conn:
             conn.execute("""
-                INSERT OR REPLACE INTO signals
+                INSERT INTO signals
                 (key, ticker, name, asset_type, signal_type, price,
                  target_price, tp1, tp2, tp3, stop_loss,
-                 score, quality, reason, extra_data, outcome,
-                 tp1_hit_at, tp2_hit_at, tp3_hit_at, sl_hit_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        NULL, NULL, NULL, NULL)
+                 score, quality, reason, extra_data, outcome)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    ticker = excluded.ticker,
+                    name = excluded.name,
+                    asset_type = excluded.asset_type,
+                    signal_type = excluded.signal_type,
+                    price = excluded.price,
+                    target_price = excluded.target_price,
+                    tp1 = excluded.tp1,
+                    tp2 = excluded.tp2,
+                    tp3 = excluded.tp3,
+                    stop_loss = excluded.stop_loss,
+                    score = excluded.score,
+                    quality = excluded.quality,
+                    reason = excluded.reason,
+                    extra_data = excluded.extra_data
             """, (key, ticker, name, asset_type, signal_type, price,
                   tp3, tp1, tp2, tp3, sl,
                   score, quality, reason, extra_json, outcome))
@@ -879,22 +938,24 @@ class Database:
         direction = normalize_signal_direction(
             extra.get('direction'), row['signal_type'])
         if direction == 'SHORT':
-            return closed < entry
-        return closed > entry
+            return bool(closed < entry)
+        return bool(closed > entry)
 
     def get_signal_stats(self, asset_type: str | None = None) -> Dict:
         """Get aggregate win-rate stats for signals.
 
         Returns:
             dict with total, open, closed, tp1_count, tp2_count, tp3_count,
-            sl_count, beakeven_count, trailing_count, tp_rate, sl_rate,
-            avg_tp_hit
+            sl_count, beakeven_count, trailing_count, superseded_count,
+            recovered_count,
+            tp_rate, sl_rate, avg_tp_hit
         """
         self.initialize()
         base = {
             'total': 0, 'open': 0, 'closed': 0,
             'tp1_count': 0, 'tp2_count': 0, 'tp3_count': 0, 'sl_count': 0,
-            'beakeven_count': 0, 'trailing_count': 0,
+            'beakeven_count': 0, 'trailing_count': 0, 'superseded_count': 0,
+            'recovered_count': 0,
             'tp_rate': 0.0, 'sl_rate': 0.0, 'avg_tp_hit': 0.0,
         }
         with self._get_conn() as conn:
@@ -938,6 +999,18 @@ class Database:
                     base['trailing_count'] += 1
                     if self._closed_in_profit(row):
                         wins += 1
+                elif o == 'superseded':
+                    # Posisi digantikan sinyal baru untuk aset yang sama.
+                    # Bukan win dan bukan loss (ditutup karena sinyal baru,
+                    # bukan karena harga), jadi tidak masuk denominator
+                    # win rate - tapi tetap dihitung supaya angkanya
+                    # cocok dengan total.
+                    base['superseded_count'] += 1
+                elif o == 'recovered':
+                    # Riwayat yang dipulihkan dari snapshot harian
+                    # (scripts/pulihkan_riwayat_sinyal.py). Hasil exit-nya
+                    # tidak diketahui, jadi bukan win dan bukan loss.
+                    base['recovered_count'] += 1
             base['closed'] = (base['tp3_count'] + base['sl_count'] +
                               base['beakeven_count'] + base['trailing_count'])
             if base['closed'] > 0:
