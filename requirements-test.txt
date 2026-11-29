@@ -1,4 +1,8 @@
 pytest>=7.0.0
 pytest-cov>=4.0.0
 pytest-asyncio>=0.23.0
+# Batas timeout per test - tanpa ini, satu test yang macet menggantung
+# seluruh CI sampai job timeout (10 menit) dan tidak jelas test mana
+# yang menggantung.
+pytest-timeout>=2.1.0
 mypy>=1.0.0

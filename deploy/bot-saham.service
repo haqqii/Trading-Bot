@@ -2,6 +2,12 @@
 Description=Bot Sinyal Saham Indonesia - Telegram Bot
 After=network.target
 Wants=network-online.target
+# Batas percobaan restart: kalau bot gagal start 5 kali dalam 5 menit,
+# systemd berhenti mencoba (service jadi 'failed'). Tanpa batas ini,
+# exit code non-zero bikin restart terus-menerus tiap 10 detik.
+# Health check yang mengirimi alert kalau bot tidak hidup.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -13,6 +19,8 @@ Environment=BOT_TOKEN_FILE=/home/ubuntu/bot-saham/.env
 ExecStart=/usr/bin/python3 /home/ubuntu/bot-saham/main.py
 ExecReload=/bin/kill -HUP $MAINPID
 ExecStop=/bin/kill -TERM $MAINPID
+# on-failure + exit code non-zero dari main.py = bot yang gagal start
+# otomatis dinyalakan ulang.
 Restart=on-failure
 RestartSec=10
 StandardOutput=journal

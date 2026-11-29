@@ -38,6 +38,40 @@ install_deps() {
     log "Install dependency dengan $py"
     "$py" -m pip install --disable-pip-version-check -r requirements.txt \
         || "$py" -m pip install --disable-pip-version-check --break-system-packages -r requirements.txt
+    # Catat versi yang benar-benar ter-resolve. requirements.txt memakai
+    # rentang (batas atas versi mayor), jadi versi tweaknya bisa berubah
+    # tiap deploy - dan perubahan pandas/yfinance bisa mengubah angka
+    # sinyal. Log ini bikin perubahannya kelihatan.
+    log "Versi dependency terpasang:"
+    "$py" -m pip list --format=freeze 2>/dev/null \
+        | grep -iE '^(python-telegram-bot|yfinance|pandas|numpy|requests|matplotlib|pillow|psutil)=' \
+        | sed 's/^/  /' || true
+}
+
+check_tls() {
+    """Cek apakah interpreter bisa melakukan koneksi TLS terverifikasi.
+
+    Health check ke Telegram memakai URL yang memuat token bot, jadi
+    sertifikatnya WAJIB dicek. Kalau CA bundle server usang, koneksinya
+    gagal - lebih baik deploy dibatalkan sekarang dengan pesan yang
+    jelas daripada bot-nya nanti gagal silence.
+    """
+    py=$(service_python)
+    "$py" - <<'PYEOF'
+import ssl
+import sys
+import urllib.request
+
+try:
+    ctx = ssl.create_default_context()
+    req = urllib.request.Request("https://api.telegram.org")
+    with urllib.request.urlopen(req, timeout=15, context=ctx):
+        pass
+except Exception as exc:
+    print(f"  TLS error: {type(exc).__name__}: {exc}", file=sys.stderr)
+    sys.exit(1)
+sys.exit(0)
+PYEOF
 }
 
 do_rollback() {
@@ -63,7 +97,7 @@ wait_healthy() {
             set -a
             . "$BOT_DIR/.env" 2>/dev/null || true
             set +a
-            if "$py" scripts/health_check.py --json --quiet; then
+            if "$py" scripts/health_check.py --json --quiet --no-alert; then
                 log "Health check: SEHAT"
                 return 0
             fi
@@ -90,6 +124,12 @@ case "$MODE" in
         if ! install_deps; then
             log "Install dependency gagal, rollback"
             do_rollback || true
+            exit 1
+        fi
+        if ! check_tls; then
+            log "Verifikasi TLS ke Telegram gagal - deploy dibatalkan"
+            log "  Perbaikannya: sudo apt-get install --reinstall ca-certificates"
+            log "  (verifikasi sertifikat TIDAK boleh dimatikan - token bot ada di URL)"
             exit 1
         fi
         sudo -n systemctl restart "$SERVICE"

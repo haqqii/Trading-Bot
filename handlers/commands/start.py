@@ -62,7 +62,7 @@ teknikal (RSI, MACD, Bollinger Bands, MA, VWAP, ADX, Ichimoku).
 📊 Saham: *{len(ALL_STOCKS)}*
 ⏱️ Timeframe: *{tf_name}*
 
-💡 _Timeframe = interval candle yg dianalisis_
+💡 _Timeframe = interval candle yang dianalisis_
 • 1m/5m → Scalping (trading cepat, 5-15 menit)
 • 15m/1h → Intraday (trading harian)
 • Default: 5 Menit (cocok untuk pemula)

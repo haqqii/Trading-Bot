@@ -6,7 +6,7 @@ Usage:
     python health_check.py               # Human-readable, alerts on failure
     python health_check.py --json       # Machine-readable JSON output
     python health_check.py --json --quiet  # JSON only, no logging
-    python health_check.py --skip-market-check  # Run even outside market hours
+    python health_check.py --skip-market-check  # Tahan alert di luar jam bursa
 
 Exit codes:
     0 = all healthy
@@ -30,6 +30,21 @@ STATE_FILE = os.path.join(BOT_DIR, 'data', 'health_state.json')
 BOT_LOCK = os.path.join(BOT_DIR, 'data', 'bot.lock')
 DB_FILE = os.path.join(BOT_DIR, 'data', 'ochobot.db')
 LOG_FILE = os.path.join(BOT_DIR, 'logs', 'health.log')
+
+# Modul utils (heartbeat) ada di root repo.
+if BOT_DIR not in sys.path:
+    sys.path.insert(0, BOT_DIR)
+
+# Emoji di output (🏥, ⚠️, 🔴) tidak bisa dicetak oleh console Windows
+# (cp1252). Kalau tidak, script ini crash dengan UnicodeEncodeError
+# tepat saat mau menampilkan statusnya.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        # reconfigure hanya ada di TextIO (Python 3.7+); kalau tidak, pakai
+        # cara lama: bungkus stream-nya.
+        _stream.reconfigure(encoding='utf-8', errors='replace')  # type: ignore[union-attr]
+    except (AttributeError, ValueError, TypeError):
+        pass
 
 os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
 
@@ -66,13 +81,19 @@ def check_bot_alive(bot_token: str) -> dict:
     import urllib.error
 
     url = f"https://api.telegram.org/bot{bot_token}/getMe"
-    result = {'ok': False, 'error': None, 'response_time_ms': 0}
+    result: dict = {'ok': False, 'error': None, 'response_time_ms': 0}
     start = time.time()
     try:
-        # Create SSL context that handles proxies/certificates gracefully
+        # Verifikasi sertifikat WAJIB hidup. URL-nya memuat token bot,
+        # jadi kalau sertifikatnya tidak dicek, siapa pun di antara bot dan
+        # api.telegram.org bisa membaca token itu dan mengirim pesan
+        # seolah-olah dia bot.
+        #
+        # Dulu di sini check_hostname=False + CERT_NONE - cara "perbaiki"
+        # yang salah kalau sertifikatnya bermasalah. Kalau habis ini gagal
+        # dengan error sertifikat, itu berarti CA bundle di server yang
+        # usang - perbaikannya update CA bundle, bukan mematikan ceknya.
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
 
         req = urllib.request.Request(url)
         with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
@@ -84,6 +105,12 @@ def check_bot_alive(bot_token: str) -> dict:
             else:
                 result['error'] = f"API returned ok=false"
                 log.error(f"getMe returned not-ok: {data}")
+    except ssl.SSLCertVerificationError as e:
+        result['error'] = (
+            f"verifikasi sertifikat TLS gagal: {e}. CA bundle server mungkin "
+            "usang - update dengan: sudo apt-get install --reinstall "
+            "ca-certificates")
+        log.error(result['error'])
     except Exception as e:
         result['error'] = str(e)
         log.error(f"getMe failed: {e}")
@@ -92,7 +119,7 @@ def check_bot_alive(bot_token: str) -> dict:
 
 def check_database() -> dict:
     """Check SQLite database connectivity and basic health."""
-    result = {'ok': False, 'error': None, 'size_mb': 0,
+    result: dict = {'ok': False, 'error': None, 'size_mb': 0,
               'wal_size_mb': 0, 'tables': {}}
     try:
         size_mb = os.path.getsize(DB_FILE) / (1024 * 1024)
@@ -127,7 +154,7 @@ def check_database() -> dict:
 
 def check_bot_lock() -> dict:
     """Check if bot lock file exists and process is alive."""
-    result = {'ok': False, 'pid': None, 'alive': False, 'error': None}
+    result: dict = {'ok': False, 'pid': None, 'alive': False, 'error': None}
     try:
         if os.path.exists(BOT_LOCK):
             with open(BOT_LOCK) as f:
@@ -148,9 +175,77 @@ def check_bot_lock() -> dict:
     return result
 
 
+def check_heartbeat() -> dict:
+    """Cek tanda kehidupan: apakah bot masih menulis heartbeat.
+
+    Ini yang membedakan "bot hidup" dari "bot diam". `getMe` ke Telegram
+    tetap sukses walau bot-nya sedang berebut getUpdates dengan instance
+    lain, jadi check berbasis API saja tidak cukup.
+
+    - Heartbeat belum ada  -> 'degraded' (bot mungkin baru start)
+    - Heartbeat basi (>5 menit) -> 'down' (event loop macet / proses mati)
+    - Heartbeat segar      -> 'healthy'
+    """
+    result: dict = {'ok': False, 'age_seconds': None, 'last_beat': None,
+              'error': None}
+    try:
+        from utils.heartbeat import (heartbeat_age, read_heartbeat,
+                                     HEARTBEAT_MAX_AGE_SECONDS)
+    except Exception as e:
+        result['error'] = f"modul heartbeat tidak bisa diimpor: {e}"
+        return result
+
+    data = read_heartbeat(BOT_DIR)
+    if not data:
+        result['error'] = "belum ada heartbeat (bot mungkin baru start)"
+        return result
+
+    result['last_beat'] = data.get('last_beat')
+    result['pid'] = data.get('pid')
+    age = heartbeat_age(BOT_DIR)
+    result['age_seconds'] = round(age, 1) if age is not None else None
+    if age is None:
+        result['error'] = "heartbeat tidak bisa dibaca"
+    elif age > HEARTBEAT_MAX_AGE_SECONDS:
+        result['error'] = (f"heartbeat basi {age/60:.1f} menit "
+                           f"(batas {HEARTBEAT_MAX_AGE_SECONDS/60:.0f} menit)")
+    else:
+        result['ok'] = True
+    return result
+
+
+def check_telegram_conflict() -> dict:
+    """Cek ada tidaknya error Conflict Telegram (dua instance, satu token).
+
+    Gejalanya: satu instance terus-menerus diberi error Conflict dan
+    diam total - user tidak dapat jawaban sama sekali. Dulu ini cuma
+    nongok di error.log.
+    """
+    result: dict = {'ok': True, 'conflicts': 0, 'new_conflicts': 0, 'error': None}
+    try:
+        from utils.heartbeat import read_heartbeat
+        data = read_heartbeat(BOT_DIR) or {}
+        count = int(data.get('conflicts') or 0)
+        result['conflicts'] = count
+
+        state = load_state()
+        previous = state.get('conflict_count')
+        if previous is not None and count > int(previous):
+            result['new_conflicts'] = count - int(previous)
+            result['ok'] = False
+            result['error'] = (f"{result['new_conflicts']} error Conflict "
+                               "Telegram baru - ada instance bot lain yang "
+                               "pakai token sama")
+        state['conflict_count'] = count
+        save_state(state)
+    except Exception as e:
+        result['error'] = str(e)
+    return result
+
+
 def check_disk_space() -> dict:
     """Check available disk space."""
-    result = {'ok': True, 'free_mb': 0, 'total_mb': 0, 'pct_free': 100}
+    result: dict = {'ok': True, 'free_mb': 0, 'total_mb': 0, 'pct_free': 100}
     try:
         import psutil
         disk = psutil.disk_usage(BOT_DIR)
@@ -178,6 +273,19 @@ def is_market_hours() -> bool:
     return market_start <= current_minutes <= market_end
 
 
+def should_alert_now(args) -> bool:
+    """Apakah alert perlu dikirim sekarang.
+
+    Bot ini jalan 24/7 (crypto), jadi status tetap harus dipantau sepanjang
+    waktu. Tapi kalau memang hanya males diganggu di luar jam bursa,
+    `--skip-market-check` dipakai: status tetap dihitung dan exit code
+    tetap benar (deploy tetap bisa salah), cuma alertnya yang ditahan.
+    """
+    if not args.skip_market_check:
+        return True
+    return is_market_hours()
+
+
 def send_alert(bot_token: str, admin_chat_id: str, message: str):
     """Send alert to admin via Telegram."""
     import ssl
@@ -191,9 +299,9 @@ def send_alert(bot_token: str, admin_chat_id: str, message: str):
         'parse_mode': 'HTML',
     }).encode()
     try:
+        # Verifikasi sertifikat hidup - token bot ada di URL-nya.
+        # Lihat catatan di check_bot_alive() kenapa ini tidak boleh dimatikan.
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
         req = urllib.request.Request(url, data=data)
         with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
             result = json.loads(resp.read())
@@ -201,6 +309,10 @@ def send_alert(bot_token: str, admin_chat_id: str, message: str):
                 log.info(f"Alert sent to {admin_chat_id}")
             else:
                 log.error(f"sendMessage failed: {result}")
+    except ssl.SSLCertVerificationError as e:
+        log.error(
+            f"Alert gagal: verifikasi sertifikat TLS gagal: {e}. "
+            "CA bundle server mungkin usang.")
     except Exception as e:
         log.error(f"Failed to send alert: {e}")
 
@@ -225,9 +337,14 @@ def main():
     parser.add_argument('--quiet', action='store_true',
                         help='Suppress stdout when using --json')
     parser.add_argument('--skip-market-check', action='store_true',
-                        help='Always run even outside market hours')
+                        help='Tahan alert di luar jam bursa (status & '
+                             'exit code tetap dihitung)')
     parser.add_argument('--alert-only-down', action='store_true',
                         help='Only alert when bot is completely down, not degraded')
+    parser.add_argument('--no-alert', action='store_true',
+                        help='Jangan kirim alert ke admin (dipakai health '
+                             'check saat deploy - heartbeat bot yang baru '
+                             'belum ada, jadi alert-nya jadi palsu)')
     args = parser.parse_args()
 
     if args.quiet:
@@ -249,6 +366,8 @@ def main():
         'database': check_database(),
         'bot_lock': check_bot_lock(),
         'disk': check_disk_space(),
+        'heartbeat': check_heartbeat(),
+        'telegram_conflict': check_telegram_conflict(),
     }
 
     # Determine overall status
@@ -256,12 +375,20 @@ def main():
     db_ok = checks['database']['ok']
     lock_ok = checks['bot_lock']['ok']
     disk_ok = checks['disk']['ok']
+    hb_ok = checks['heartbeat']['ok']
+    conflict_ok = checks['telegram_conflict']['ok']
 
     # Overall: 0=healthy, 1=degraded, 2=down
-    if bot_ok and db_ok and lock_ok and disk_ok:
+    #
+    # 'down' kalau bot tidak hidup sama sekali: API tidak merespons, atau
+    # heartbeat-nya basi (event loop macet / proses mati). Dulu hanya
+    # 'getMe gagal' yang dihitung down - jadi bot yang beku tapi API-nya
+    # masih bisa dijawab dilaporkan SEHAT.
+    if bot_ok and db_ok and lock_ok and disk_ok and hb_ok and conflict_ok:
         overall = 'healthy'
         exit_code = 0
-    elif not bot_ok:
+    elif not bot_ok or (not hb_ok and checks['heartbeat'].get('age_seconds')):
+        # Heartbeat sudah pernah ada tapi basi -> bot hidup tapi macet.
         overall = 'down'
         exit_code = 2
     else:
@@ -302,13 +429,35 @@ def main():
     else:
         print(f"   Bot lock: {lock_info['error'] or 'not found'}")
 
+    hb_info = checks['heartbeat']
+    if hb_info['ok']:
+        print(f"   Heartbeat: OK (umur {hb_info['age_seconds']:.0f} dtk)")
+    else:
+        print(f"   Heartbeat: {hb_info['error'] or 'tidak ada'}")
+
+    conflict_info = checks['telegram_conflict']
+    if conflict_info['ok']:
+        print(f"   Konflik Telegram: 0 baru "
+              f"(total {conflict_info['conflicts']})")
+    else:
+        print(f"   ⚠️  {conflict_info['error']}")
+
     print(f"   Disk: {checks['disk']['pct_free']}% free "
           f"({checks['disk']['free_mb']:.0f} MB free)")
 
+    state = load_state()
+    # --no-alert: health check yang dipakai saat deploy. Heartbeat bot
+    # yang baru belum ada saat deploy, jadi statusnya bisa 'down'/'degraded'
+    # sementara - dan alert-nya jadi palsu. Penghitung kegagalannya juga
+    # tidak boleh disentuh, supaya timer tetap bisa kirim alert.
+    if args.no_alert or not should_alert_now(args):
+        log.info(f"Health check: {overall} | exit={exit_code} (tanpa alert)")
+        sys.exit(exit_code)
+
     if overall == 'down' and admin_chat_id:
-        state = load_state()
         consecutive_failures = state.get('consecutive_failures', 0) + 1
         state['consecutive_failures'] = consecutive_failures
+        state['consecutive_degraded'] = 0
         save_state(state)
 
         should_alert = consecutive_failures == 1 or consecutive_failures >= 30
@@ -324,15 +473,46 @@ def main():
             )
             send_alert(bot_token, admin_chat_id, msg)
             log.info(f"Alert sent for failure #{consecutive_failures}")
-    elif overall != 'down':
-        state = load_state()
-        if state.get('consecutive_failures', 0) > 0:
-            log.info(f"Bot recovered after {state['consecutive_failures']} failures")
+    elif overall == 'degraded' and admin_chat_id:
+        # Bot hidup tapi ada masalah nyata: event loop macet, lock file
+        # mati, atau ada dua instance yang berebut token. Ini bug
+        # sungguhan - jadi dikirimi alert, tapi baru setelah 2 siklus
+        # berturut-turut supaya tidak berkejut-kejut.
+        consecutive_degraded = state.get('consecutive_degraded', 0) + 1
+        state['consecutive_degraded'] = consecutive_degraded
         state['consecutive_failures'] = 0
         save_state(state)
 
-    if not args.skip_market_check and not is_market_hours():
-        log.info("Outside market hours, no alert needed")
+        if consecutive_degraded >= 2:
+            should_alert = (consecutive_degraded == 2 or
+                            consecutive_degraded % 30 == 0)
+            if should_alert:
+                rincian = []
+                if not hb_ok:
+                    rincian.append(f"• Heartbeat: {hb_info.get('error')}")
+                if not conflict_ok:
+                    rincian.append(f"• {conflict_info.get('error')}")
+                if not lock_ok:
+                    rincian.append(f"• Lock file: {lock_info.get('error')}")
+                if not db_ok:
+                    rincian.append("• Database tidak bisa dibaca")
+                msg = (
+                    f"🟡 <b>Bot Ochobot DEGRADED</b>\n\n"
+                    f"🕐 {now_wib.strftime('%d/%m %H:%M')} WIB\n"
+                    f"⏱️ Degraded #{consecutive_degraded}x\n\n"
+                    + "\n".join(rincian) +
+                    f"\n\n<i>Cek: journalctl -u bot-saham -n 30</i>"
+                )
+                send_alert(bot_token, admin_chat_id, msg)
+                log.info(f"Degraded alert sent (#{consecutive_degraded})")
+    else:
+        if state.get('consecutive_failures', 0) > 0:
+            log.info(f"Bot recovered after {state['consecutive_failures']} failures")
+        if state.get('consecutive_degraded', 0) > 0:
+            log.info(f"Bot recovered after {state['consecutive_degraded']} degraded checks")
+        state['consecutive_failures'] = 0
+        state['consecutive_degraded'] = 0
+        save_state(state)
 
     log.info(f"Health check: {overall} | exit={exit_code}")
     sys.exit(exit_code)

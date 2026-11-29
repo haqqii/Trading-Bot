@@ -39,6 +39,7 @@ data/stocks_cache.json
 
 # Health check consecutive-failure state
 data/health_state.json
+data/heartbeat.json
 
 # Registry ticker crypto yang tidak ada di Yahoo Finance
 data/crypto_yahoo_missing.json
@@ -82,3 +83,8 @@ data/morning_sent.txt
 
 # Cloudflare Tunnel installer (don't commit)
 cloudflared.deb
+
+# Coverage report (dari pytest --cov)
+.coverage
+coverage.xml
+htmlcov/

@@ -299,4 +299,3 @@ echo "  systemctl stop $SERVICE_NAME      # Stop bot"
 echo "  journalctl -u $SERVICE_NAME -f    # View logs"
 echo "  bash /home/$BOT_USER/update.sh    # Update bot"
 echo ""
-EOF

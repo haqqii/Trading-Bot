@@ -53,7 +53,7 @@ def backup_database() -> str:
     db_path = 'ochobot.db'
     if not os.path.exists(db_path):
         logger.warning(f"Database file {db_path} not found, nothing to backup")
-        return None
+        return ""
 
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     backup_path = f'ochobot_backup_{timestamp}.db'
@@ -124,7 +124,7 @@ def verify_new_bot(token: str) -> bool:
             await bot.close()
             return False
 
-    return asyncio.run(check())
+    return bool(asyncio.run(check()))
 
 
 def full_migration_workflow():

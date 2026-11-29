@@ -29,7 +29,7 @@ class RateLimiter:
                  state_file: Optional[str] = None, reserved: int = 0):
         self.max_calls = max_calls
         self.period = period
-        self.calls = deque()
+        self.calls: deque = deque()
         self.lock = threading.Lock()
         # Condition di atas lock yang sama: menunggu slot melepas lock,
         # jadi pemanggil lain (terutama yang prioritas) tidak ikut terblokir
@@ -94,8 +94,8 @@ class RateLimiter:
         pemanggil prioritas.
         """
         if priority:
-            return self.max_calls
-        return max(1, self.max_calls - self.reserved)
+            return int(self.max_calls)
+        return int(max(1, self.max_calls - self.reserved))
 
     def can_call(self, priority: bool = False):
         """Check if we can make a call without waiting"""
@@ -336,7 +336,7 @@ def coingecko_can_call_now(priority: bool = False) -> bool:
     priority=True: jalur yang butuh cepat boleh memakai kuota cadangan,
     jadi syaratnya lebih longgar.
     """
-    return _coingecko_limiter.can_call(priority=priority)
+    return bool(_coingecko_limiter.can_call(priority=priority))
 
 
 def reset_all_circuit_breakers():

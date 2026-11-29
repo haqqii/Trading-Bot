@@ -6,26 +6,36 @@ on:
   pull_request:
     branches: [master, main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.10 = versi Python di VM produksi (dari /opt/venv/lib/python3.10).
+        # 3.12 = versi paling baru yang dipakai devs - supaya breakage
+        # terlihat sebelum naik ke produksi.
+        python-version: ['3.10', '3.12']
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: ${{ matrix.python-version }}
 
       - name: Cache pip packages
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('requirements*.txt') }}
+          key: ${{ runner.os }}-pip-py${{ matrix.python-version }}-${{ hashFiles('requirements*.txt') }}
           restore-keys: |
-            ${{ runner.os }}-pip-
+            ${{ runner.os }}-pip-py${{ matrix.python-version }}-
 
       - name: Install dependencies
         run: |
@@ -33,12 +43,28 @@ jobs:
           pip install -r requirements-test.txt
 
       - name: Run tests
-        run: python -m pytest tests/ -q --tb=short
+        # --timeout: satu test yang macet harus gagal dalam 2 menit, bukan
+        # menggantung sampai job timeout dan tidak jelas test mana penyebabnya.
+        run: python -m pytest tests/ -q --tb=short --timeout=120
+
+      - name: Coverage
+        run: |
+          python -m pytest tests/ -q --timeout=120 \
+            --cov=. --cov-report=term-missing --cov-report=xml \
+            --cov-fail-under=70
+
+      - name: Type check (mypy)
+        # mypy sudah dikonfigurasi di mypy.ini (batas atas versi mayor
+        # dependency ada di requirements.txt - lihat comment di sana).
+        run: python -m mypy .
 
       - name: Upload test results
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results
-          path: .pytest_cache/
+          name: test-results-py${{ matrix.python-version }}
+          path: |
+            coverage.xml
+            .pytest_cache/
           retention-days: 7
+          if-no-files-found: ignore

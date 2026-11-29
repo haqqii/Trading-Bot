@@ -17,9 +17,17 @@ import logging
 import logging.handlers
 import threading
 
-# Fix UTF-8 output for Windows
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
+# Fix UTF-8 output for Windows.
+#
+# HANYA saat bot dijalankan langsung. Kalau modul ini di-import (mis. di
+# test), sys.stdout/sys.stderr tidak boleh diganti - pytest memakai stdout
+# untuk menangkap output, dan begitu stream aslinya ditutup, seluruh
+# sesi test jadi error "I/O operation on closed file".
+if __name__ == '__main__':
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8',
+                                  errors='replace')
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8',
+                                  errors='replace')
 
 # Create logs directory if not exists (needed for logging setup below)
 logs_dir = os.path.join(os.path.dirname(__file__), 'logs')
@@ -78,9 +86,12 @@ logging.basicConfig(
 # Tag-nya bisa diganti lewat env LOG_TAG, jadi nama di log tidak harus
 # menyebut fungsi botnya. Defaultnya tetap "trading" supaya jalan tanpa
 # konfigurasi apa pun.
+#
+# Dipasang di main(), bukan waktu modul di-import: install() mengubah
+# log record factory GLOBAL, jadi meng-import main.py saja sudah
+# mengubah nama logger di seluruh proses (dan merusak test lain).
 from utils.log_tag import install as install_log_tag
 from utils.log_tag import tag_dari_env
-install_log_tag(tag_dari_env())
 
 # yfinance menulis "ticker ini tidak punya datanya" sebagai ERROR. Itu bukan
 # bug bot, jadi harusnya tidak naik jadi alert ke admin - dan filter-nya
@@ -91,27 +102,48 @@ install_provider_filters()
 logger = logging.getLogger(__name__)
 
 # Single instance lock - prevent multiple bot instances
+#
+# Lock-nya diambil di main(), bukan waktu modul di-import. Dulu file
+# lock ditulis begitu modul di-import, jadi meng-import main.py saja
+# sudah mengubah state bot (dan bisa membuat bot yang sedang jalan
+# terlihat "sudah jalan"). Lock di dalam main() juga lebih benar:
+# proses yang di-import (mis. di test) tidak ikut mengunci bot.
 DATA_DIR = os.path.join(os.path.dirname(__file__), 'data')
 os.makedirs(DATA_DIR, exist_ok=True)
 LOCK_FILE = os.path.join(DATA_DIR, 'bot.lock')
-if os.path.exists(LOCK_FILE):
-    try:
-        with open(LOCK_FILE, 'r') as f:
-            pid = int(f.read().strip())
-        import psutil
-        if psutil.pid_exists(pid):
-            logger.critical(f"Bot sudah jalan (PID: {pid})")
-            logger.critical("Stop instance lama dulu atau kill proses python.")
-            sys.exit(1)
-        else:
-            logger.warning(f"Stale lock file found (PID {pid}), removing...")
-            os.remove(LOCK_FILE)
-    except Exception as e:
-        logger.warning(f"Stale lock probe failed: {e}")
 
-# Write our PID to lock file
-with open(LOCK_FILE, 'w') as f:
-    f.write(str(os.getpid()))
+
+def acquire_lock() -> bool:
+    """Ambil lock instance tunggal. False kalau instance lain sudah jalan.
+
+    Pengecekan PID memakai psutil. Catatan: PID tidak berarti lintas
+    container - dua container bisa sama-sama punya PID yang sama tapi
+    namespace-nya berbeda, jadi lock file tidak bisa mencegah dua
+    container berebut token yang sama (gejalanya: error Telegram
+    "Conflict" - yang sekarang dideteksi health check).
+    """
+    if os.path.exists(LOCK_FILE):
+        try:
+            with open(LOCK_FILE, 'r') as f:
+                pid = int(f.read().strip())
+            import psutil
+            if psutil.pid_exists(pid):
+                logger.critical(f"Bot sudah jalan (PID: {pid})")
+                logger.critical("Stop instance lama dulu atau kill proses python.")
+                return False
+            else:
+                logger.warning(f"Stale lock file found (PID {pid}), removing...")
+                os.remove(LOCK_FILE)
+        except Exception as e:
+            logger.warning(f"Stale lock probe failed: {e}")
+
+    try:
+        with open(LOCK_FILE, 'w') as f:
+            f.write(str(os.getpid()))
+    except Exception as e:
+        logger.warning(f"Gagal menulis lock file: {e}")
+    return True
+
 
 from telegram.ext import Application
 
@@ -134,8 +166,15 @@ logging.getLogger('pandas').setLevel(logging.WARNING)
 logging.getLogger('httpx').setLevel(logging.WARNING)
 
 
-def main():
-    """Main entry point for the bot"""
+def main() -> int:
+    """Main entry point for the bot.
+
+    Return: kode exit (0 = normal, 1 = gagal start).
+
+    Penting: kode exit harus TIDAK 0 kalau bot gagal start. systemd-nya
+    pakai `Restart=on-failure`, jadi exit 0 artinya "berjalan normal" dan
+    bot yang sudah mati tidak akan pernah dinyalakan ulang.
+    """
     import sys
 
     try:
@@ -145,12 +184,25 @@ def main():
         sys.stdout.write("KILL_SKIP\n")
         sys.stdout.flush()
 
+        # Prefix nama logger (pembeda bot trading vs bot Zulip di log
+        # container yang sama). Dipasang di sini, bukan waktu import.
+        install_log_tag(tag_dari_env())
+
         if BOT_TOKEN == 'YOUR_BOT_TOKEN_HERE':
             sys.stdout.write("NO_TOKEN\n")
             sys.stdout.flush()
             logger.critical("Telegram bot token not found!")
             logger.critical("Please set TELEGRAM_BOT_TOKEN in .env file or environment variable.")
-            return
+            # Exit non-zero: ini kesalahan konfigurasi, bukan berhenti
+            # normal. systemd akan coba restart (dibatasi StartLimit di
+            # unit file) dan health check akan menandai bot sebagai mati.
+            return 1
+
+        # Lock instance tunggal. Kalau instance lain sudah jalan, jangan
+        # start - dua instance yang berebut getUpdates itu yang membuat
+        # satu instance diam total.
+        if not acquire_lock():
+            return 1
 
         # Load stocks
         sys.stdout.write("LOADING_STOCKS\n")
@@ -229,6 +281,15 @@ def main():
             if isinstance(err, BadRequest) and "Message is not modified" in str(err):
                 logger.debug(f"Suppressed no-op edit: {err}")
                 return
+            # Conflict = dua instance bot berebut getUpdates dengan token
+            # yang sama. Salah satunya jadi diam total - user tidak dapat
+            # jawaban. Dicatat supaya health check bisa mendeteksinya.
+            if type(err).__name__ == 'Conflict':
+                from utils.heartbeat import record_conflict
+                count = record_conflict()
+                logger.error(
+                    f"Telegram Conflict #{count} - ada instance bot lain "
+                    "yang pakai token sama. Instance ini bisa diam total.")
             logger.exception("Unhandled exception in handler:", exc_info=err)
         app.add_error_handler(_on_error)
 
@@ -286,13 +347,20 @@ def main():
         import traceback
         sys.stdout.write(f"ERROR:{str(e)}\n")
         traceback.print_exc()
+        # Exit non-zero. Dulu exception apa pun berakhir dengan exit 0,
+        # jadi systemd (Restart=on-failure) menganggapnya "berhenti
+        # normal" dan TIDAK pernah menyalakan ulang bot yang sudah mati.
+        logger.critical("Bot gagal jalan: %s: %s", type(e).__name__, e)
+        return 1
+
+    return 0
 
 
 # Import Update at module level
 try:
     from telegram import Update
-except ImportError:
-    Update = None
+except ImportError:  # pragma: no cover
+    Update = None  # type: ignore[assignment, misc]
 
 
 import signal
@@ -321,10 +389,19 @@ signal.signal(signal.SIGINT, signal_handler)
 signal.signal(signal.SIGTERM, signal_handler)
 
 if __name__ == "__main__":
+    # Kode exit dari main() harus diteruskan. Dulu SystemExit ikut
+    # ditangkap di sini lalu dibuang, jadi main() yang mengembalikan 1
+    # berakhir jadi exit 0 - persis bug yang bikin systemd tidak pernah
+    # menyalakan ulang bot yang mati.
+    exit_code = 0
     try:
-        main()
-    except (KeyboardInterrupt, SystemExit):
+        exit_code = main() or 0
+    except KeyboardInterrupt:
         logger.info("Bot dihentikan via KeyboardInterrupt!")
-        cleanup()
+    except SystemExit as e:
+        exit_code = int(e.code or 0)
     finally:
         cleanup()
+    if exit_code:
+        logger.critical("Bot berhenti dengan kode exit %d", exit_code)
+    sys.exit(exit_code)

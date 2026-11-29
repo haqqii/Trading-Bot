@@ -24,7 +24,7 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +33,25 @@ jobs:
 
       - name: Cek script deploy
         run: bash -n deploy/ci-deploy.sh
+
+      # Gerbang test. Tanpa langkah ini, commit yang test-nya gagal
+      # tetap bisa dikirim ke produksi - workflow test (test.yml) jalan
+      # sendiri dan hasilnya tidak terikat ke workflow ini.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -r requirements-test.txt
+
+      - name: Jalankan test
+        run: python -m pytest tests/ -q --tb=short --timeout=120
+
+      - name: Type check (mypy)
+        run: python -m mypy .
 
       - name: Siapkan SSH
         id: ssh
