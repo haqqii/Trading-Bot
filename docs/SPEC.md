@@ -813,9 +813,40 @@ konfigurasi ini tidak bisa diam-diam berubah.
 **`requirements.txt`** memakai **batas atas versi mayor**
 (`pandas>=2.0.0,<4.0`, `yfinance>=0.2.0,<2.0`, ...). Rilis besar tidak
 bisa diam-diam masuk ke produksi - perubahan perilaku pandas atau
-yfinance bisa mengubah angka sinyal dan hasil backtest, dan hasil itu
-yang dipakai mengambil keputusan. Batas bawah tetap longgar supaya
-Python 3.10 (VM) dan 3.12+ (CI) sama-sama bisa install.
+yfinance bisa mengubah angka sinyal dan hasil backtest.
+
+### 4.1.1 Lock file: CI dan produksi wajib versi sama
+
+Batas atas versi mayor **belum cukup** untuk reproducible. Bot berjalan
+di container dengan image yang dibangun untuk bot lain (Zulip) lalu
+dipakai ulang, jadi dependency bot **bukan** hasil `pip install -r
+requirements.txt`. Kenyataannya:
+
+| | Container bot (produksi) | CI (dari requirements.txt) |
+|---|---|---|
+| pandas | 2.3.3 | 3.0.3 |
+| numpy | 2.2.6 | 2.4.4 |
+| yfinance | 1.8.0 | 1.3.0→1.8.0 |
+
+Artinya CI bisa menguji env yang **bukan** env produksi - ada kelas bug
+yang lolos CI lalu rusak di produksi. (Diperiksa: output indikator
+RSI/MACD/BB/MA di dua env itu identik sampai 10 desimal, jadi saat ini
+belum ada perbedaan angka - tapi itu karena kebetulan, bukan karena
+dijamin.)
+
+Sekarang ada **`requirements-lock.txt`**: versi eksak yang dipakai bot.
+CI (dan deploy) install dari lock file itu, dan `scripts/cek_env.py`
+membandingkan versi yang terpasang dengan lock file:
+
+```
+python scripts/cek_env.py            # cek, keluar 1 kalau beda
+python scripts/cek_env.py --tulis    # tulis ulang dari env yang terpasang
+```
+
+Smoke test ikut memeriksanya, jadi penyimpangan versi di produksi
+ketahuan **sebelum deploy**, bukan sesudah.
+
+### 4.1.2 Deploy script & verifikasi
 
 `deploy/ci-deploy.sh` mencatat versi dependency yang benar-benar
 ter-resolve di log deploy, jadi kalau ada yang berubah, kelihatan.
@@ -827,7 +858,7 @@ requests tidak bergantung versi `requests` yang kebetulan terpasang.
 Tanpa stub itu, mypy di laptop bisa buta untuk semua kode yang
 menyentuh requests - error yang sama lolos lokal tapi merah di CI.
 
-### 4.1.1 Smoke test (data live)
+### 4.1.3 Smoke test (data live)
 
 Unit test menjawab "apakah kode ini salah untuk data yang sudah
 dipotong". Smoke test (`scripts/smoke_test.py`) menjawab pertanyaan

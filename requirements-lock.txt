@@ -1,0 +1,21 @@
+# Versi PERSIS yang dipakai bot di container produksi.
+#
+# Kenapa ada file ini: image bot dibangun untuk bot lain (Zulip) lalu
+# dipakai ulang, jadi dependency-nya bukan hasil `pip install
+# -r requirements.txt`. Akibatnya CI (yang install dari requirements.txt)
+# bisa menguji versi berbeda dari yang bot pakai - pandas 3.0.3 di CI vs
+# 2.3.3 di bot. Kelas bug yang begitu lolos CI dan rusak di produksi.
+#
+# File ini dipakai CI (test.yml) DAN dicek oleh smoke test, jadi
+# penyimpangan versi ketahuan sebelum deploy.
+#
+# Cara memperbarui: jalankan `python scripts/cek_env.py --tulis` di
+# dalam container bot, lalu commit hasilnya.
+python-telegram-bot[job-queue]==22.8
+yfinance==1.8.0
+pandas==2.3.3
+numpy==2.2.6
+requests==2.34.2
+matplotlib==3.10.9
+Pillow==12.3.0
+psutil==7.2.2

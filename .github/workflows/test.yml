@@ -38,9 +38,16 @@ jobs:
             ${{ runner.os }}-pip-py${{ matrix.python-version }}-
 
       - name: Install dependencies
+        # Dipakai requirements-lock.txt, bukan requirements.txt: image bot
+        # dibangun untuk bot lain lalu dipakai ulang, jadi dependency bot
+        # bukan hasil requirements.txt. Lock file mengikat CI ke versi yang
+        # benar-benar dipakai produksi.
         run: |
-          pip install -r requirements.txt
+          pip install -r requirements-lock.txt
           pip install -r requirements-test.txt
+
+      - name: Cek versi dependency
+        run: python scripts/cek_env.py
 
       - name: Run tests
         # --timeout: satu test yang macet harus gagal dalam 2 menit, bukan

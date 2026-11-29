@@ -344,6 +344,34 @@ def cek_toggle_alert() -> tuple[str, str]:
     return PASS, 'toggle mati = provider tidak dipanggil; toggle hidup = dipanggil'
 
 
+def cek_env() -> tuple[str, str]:
+    """Versi dependency harus cocok dengan requirements-lock.txt.
+
+    Image bot dibangun untuk bot lain lalu dipakai ulang, jadi
+    dependency-nya bisa berbeda dari requirements.txt. Kalau berbeda,
+    CI menguji env yang bukan env produksi - ada kelas bug yang lolos
+    CI tapi rusak di produksi.
+    """
+    from scripts.cek_env import (baca_lock, bandingkan, lock_berlaku,
+                                versi_terpasang)
+
+    if not lock_berlaku():
+        return SKIP, ("lock file tidak berlaku untuk interpreter ini "
+                      "(Python >= 3.14) - hanya produksi & CI yang "
+                      "perlu Dicek")
+
+    lock = baca_lock()
+    if not lock:
+        return FAIL, ("requirements-lock.txt tidak ada atau kosong - "
+                      "CI dan bot jadi tidak terikat ke versi yang sama")
+    beda = bandingkan(lock, versi_terpasang())
+    if beda:
+        detail = ', '.join(f"{paket} {tersedia} (lock {kunci})"
+                           for paket, kunci, tersedia in beda)
+        return FAIL, f"versi dependency beda dari lock file: {detail}"
+    return PASS, f"{len(lock)} paket cocok dengan lock file"
+
+
 def cek_health_check() -> tuple[str, str]:
     """scripts/health_check.py harus jalan dan keluar dengan kode yang wajar."""
     proses = subprocess.run(
@@ -374,6 +402,7 @@ def main() -> int:
     print('=' * 62, flush=True)
 
     # --- yang tidak butuh jaringan ---
+    jalankan('versi dependency cocok dengan lock file', cek_env)
     jalankan('toggle "Alert Favorit" dihormati', cek_toggle_alert)
     jalankan('aturan keluar (breakeven + trailing)', cek_aturan_keluar)
     jalankan('health_check.py jalan', cek_health_check)

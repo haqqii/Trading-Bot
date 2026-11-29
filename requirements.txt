@@ -1,9 +1,14 @@
 # Dependency runtime bot.
 #
+# CATATAN: file ini hanya memberi RENTANG. Yang benar-benar dipakai CI
+# dan yang dipakai bot di container ada di requirements-lock.txt - file itu
+# yang mengikat keduanya ke versi yang sama. Jangan tambah/ubah versi di
+# sini tanpa memperbarui lock file-nya.
+#
 # Batas atas (versi mayor) dipakai supaya rilis besar tidak diam-diam
 # masuk ke produksi. Perubahan perilaku pandas atau yfinance bisa mengubah
 # angka sinyal dan hasil backtest - dan hasil itu yang dipakai untuk
-# mengambil keputusan, jadi harus reproducible.
+# mengambil keputusan.
 #
 # Batas bawah tetap longgar supaya Python 3.10 (dipakai di VM) dan 3.12+
 # (dipakai di CI) sama-sama bisa install: pip memilih versi yang
