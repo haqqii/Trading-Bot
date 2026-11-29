@@ -13,7 +13,8 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from utils.backtest import (build_data_at, simulate_outcome, run_backtest, summarize,
-                           compare_features, collect_signals, find_data_problems)
+                           compare_features, collect_signals, find_data_problems,
+                           compare_exit_mgmt)
 from services.signal_service import FEATURES, set_features
 
 
@@ -225,8 +226,12 @@ class TestGateFilter:
         df = make_df(rising_after_dip_prices())
         fake = FakeSignalService(GATE_SCENARIO)
         monkeypatch.setattr('utils.backtest.SignalService', fake)
+        # allow_overlapping: yang diuji di sini efek GERBANG. Aturan
+        # "satu posisi per aset" diuji terpisah di test_harness_fidelity.py
+        # - kalau tidak, aturan itu yang menutupi sinyal berikutnya.
         trades = run_backtest(df, market='stock', timeframe='60', horizon=10,
-                              cooldown_bars=2, min_quality='STRONG')
+                              cooldown_bars=2, min_quality='STRONG',
+                              allow_overlapping=True)
         assert [t['bar'] for t in trades] == [115, 118]
         assert all(t['quality'] == 'STRONG' for t in trades)
 
@@ -242,11 +247,12 @@ class TestGateFilter:
         monkeypatch.setattr('utils.backtest.SignalService', fake)
 
         semua = run_backtest(df, market='stock', timeframe='60', horizon=10,
-                             cooldown_bars=2)
+                             cooldown_bars=2, allow_overlapping=True)
         assert [t['bar'] for t in semua] == [115, 117]
 
         gerbang = run_backtest(df, market='stock', timeframe='60', horizon=10,
-                               cooldown_bars=2, min_quality='STRONG')
+                               cooldown_bars=2, min_quality='STRONG',
+                               allow_overlapping=True)
         assert [t['bar'] for t in gerbang] == [115, 118]
 
 
@@ -258,7 +264,8 @@ class TestCompareGate:
         fake = FakeSignalService(GATE_SCENARIO)
         monkeypatch.setattr('utils.backtest.SignalService', fake)
         result = compare_gate(df, market='stock', timeframe='60', horizon=10,
-                              cooldown_bars=2, fee_pct=0.3)
+                              cooldown_bars=2, fee_pct=0.3,
+                              allow_overlapping=True)
         assert set(result) >= {'semua', 'gerbang', 'trades_semua', 'trades_gerbang'}
         assert [t['bar'] for t in result['trades_semua']] == [115, 117]
         assert [t['bar'] for t in result['trades_gerbang']] == [115, 118]
@@ -392,3 +399,171 @@ class TestMomentumGuard:
                               cooldown_bars=5, exit_model='signal',
                               momentum_guard=10.0)
         assert dengan == []
+
+
+class TestCompareExitMgmt:
+    """A/B aturan keluar harus benar-benar membandingkan dua lengan.
+
+    Regression: flag exit_mgmt dibaca dari FEATURES SESUDAH collect_signals()
+    mengembalikannya ke nilai semula. Dua lengan A/B lalu dapat nilai yang
+    sama dan hasilnya identik - perbandingan Aturan Keluar di SPEC 3.1.1
+    jadi no-op (tidak ada yang benar-benar diukur).
+    """
+
+    @staticmethod
+    def _tp_then_retrace_prices():
+        """Flat -> turun -> naik (sinyal BUY) -> kena TP1 -> balik ke entry
+        -> naik lagi.
+
+        Pola ini yang membedakan dua lengan: tanpa SL bergerak, harga yang
+        balik ke entry menyentuh SL LAMA (rugi penuh). Dengan SL bergerak,
+        SL sudah digeser ke entry (breakeven) jadi profit terkunci.
+        """
+        flat = [100.0] * 80
+        dip = [100.0 - (i + 1) * 0.5 for i in range(20)]      # 90.0
+        up1 = [90.0 + (i + 1) * 2.0 for i in range(15)]       # 120.0 (TP1)
+        back = [120.0 - (i + 1) * 2.0 for i in range(15)]      # 90.0 (balik)
+        up2 = [90.0 + (i + 1) * 3.0 for i in range(30)]       # 180.0 (TP3)
+        return flat + dip + up1 + back + up2
+
+    def test_two_arms_are_not_identical(self):
+        df = make_df(self._tp_then_retrace_prices())
+        result = compare_exit_mgmt(df, market='stock', timeframe='60',
+                                    horizon=40, cooldown_bars=12,
+                                    fee_pct=0.3, exit_model='ladder')
+        off, on = result['trades_off'], result['trades_on']
+        assert off, "harus ada trade untuk diukur"
+        assert on, "harus ada trade untuk diukur"
+        assert off != on, (
+            "kedua lengan A/B identik - aturan SL bergerak tidak pernah "
+            "diukur, jadi angka expectancy di SPEC tidak bisa dipercaya")
+
+    def test_manage_exit_locks_profit_when_price_retraces(self):
+        """Lengan 'on' harus lebih baik: SL digeser ke entry, jadi harga
+        yang balik tidak menghapus profit yang sudah tercapai."""
+        df = make_df(self._tp_then_retrace_prices())
+        signals = collect_signals(df, market='stock', timeframe='60')
+        assert signals, "fixture harus menghasilkan sinyal"
+
+        off = run_backtest(df, market='stock', timeframe='60', horizon=40,
+                           signals=signals, exit_model='ladder',
+                           manage_exit=False)
+        on = run_backtest(df, market='stock', timeframe='60', horizon=40,
+                          signals=signals, exit_model='ladder',
+                          manage_exit=True)
+
+        def total(trades):
+            return sum(t.get('exit_ret_pct', 0.0) for t in trades)
+
+        assert total(on) > total(off), (
+            "SL bergerak harus menahan P/L lebih baik saat harga berbalik")
+
+    def test_manage_exit_flag_changes_simulation(self):
+        """manage_exit eksplisit harus mengubah hasil, walau FEATURES default.
+
+        Sinyal yang sama dipakai dua kali, jadi yang dibandingkan murni
+        simulasi exit - bukan hasil mesin sinyal.
+        """
+        df = make_df(self._tp_then_retrace_prices())
+        signals = collect_signals(df, market='stock', timeframe='60')
+        assert signals, "fixture harus menghasilkan sinyal"
+
+        off = run_backtest(df, market='stock', timeframe='60', horizon=40,
+                           signals=signals, exit_model='ladder',
+                           manage_exit=False)
+        on = run_backtest(df, market='stock', timeframe='60', horizon=40,
+                          signals=signals, exit_model='ladder',
+                          manage_exit=True)
+        assert off != on, "manage_exit=True dan False harus beda hasil"
+
+    def test_manage_exit_defaults_to_feature_flag(self):
+        """Tanpa manage_exit eksplisit, flag global yang dipakai."""
+        df = make_df(self._tp_then_retrace_prices())
+        signals = collect_signals(df, market='stock', timeframe='60')
+
+        set_features(exit_mgmt=False)
+        default_off = run_backtest(df, market='stock', timeframe='60',
+                                   horizon=40, signals=signals,
+                                   exit_model='ladder')
+        set_features(exit_mgmt=True)
+        default_on = run_backtest(df, market='stock', timeframe='60',
+                                  horizon=40, signals=signals,
+                                  exit_model='ladder')
+        assert default_off != default_on, (
+            "features={'exit_mgmt': ...} harus tetap menghormati flag")
+
+    def test_feature_flag_restored_after_compare(self):
+        df = make_df(self._tp_then_retrace_prices())
+        compare_exit_mgmt(df, market='stock', timeframe='60', horizon=40,
+                          cooldown_bars=12, fee_pct=0.3, exit_model='ladder')
+        assert FEATURES['exit_mgmt'] is True
+
+    def test_exit_label_matches_whether_sl_actually_moved(self):
+        """Tanpa aturan keluar, SL tidak pernah digeser - exitnya 'sl',
+        bukan 'beakeven' (label yang salah bikin A/B sulit dibaca)."""
+        df = make_df(self._tp_then_retrace_prices())
+        signals = collect_signals(df, market='stock', timeframe='60')
+        off = run_backtest(df, market='stock', timeframe='60', horizon=40,
+                           signals=signals, exit_model='ladder',
+                           manage_exit=False)
+        for t in off:
+            assert t['outcome'] not in ('beakeven', 'trailing'), (
+                "SL tidak digeser tanpa manage_exit, jadi exitnya bukan "
+                "beakeven/trailing")
+
+
+class TestResolveExitModel:
+    """--exit-model eksplisit harus dihormati, termasuk saat A/B.
+
+    Regression: pilihan --exit-model diabaikan kalau --compare exit, jadi
+    aturan keluar hanya bisa diukur dengan model 'ladder' - padahal model
+    'signal' (tahan 100% sampai TP3/SL) yang paling sesuai dengan bot live.
+    """
+
+    @staticmethod
+    def _args(compare=None, exit_model=None):
+        import argparse
+        return argparse.Namespace(compare=compare, exit_model=exit_model)
+
+    def test_explicit_exit_model_wins_over_compare(self):
+        from scripts.backtest import resolve_exit_model
+        assert resolve_exit_model(
+            self._args(compare='exit', exit_model='signal')) == 'signal'
+        assert resolve_exit_model(
+            self._args(compare='exit', exit_model='ladder')) == 'ladder'
+
+    def test_compare_exit_defaults_to_ladder(self):
+        from scripts.backtest import resolve_exit_model
+        assert resolve_exit_model(self._args(compare='exit')) == 'ladder'
+        assert resolve_exit_model(self._args(compare='gate')) == 'ladder'
+
+    def test_without_compare_defaults_to_tp1(self):
+        from scripts.backtest import resolve_exit_model
+        assert resolve_exit_model(self._args()) == 'tp1'
+
+
+class TestCompareExitMgmtExitModel:
+    """A/B aturan keluar harus bisa memakai model exit yang diminta."""
+
+    @staticmethod
+    def _tp_then_retrace_prices():
+        flat = [100.0] * 80
+        dip = [100.0 - (i + 1) * 0.5 for i in range(20)]
+        up1 = [90.0 + (i + 1) * 2.0 for i in range(15)]
+        back = [120.0 - (i + 1) * 2.0 for i in range(15)]
+        up2 = [90.0 + (i + 1) * 3.0 for i in range(30)]
+        return flat + dip + up1 + back + up2
+
+    def test_exit_model_changes_measurement(self):
+        """Model 'ladder' (partial profit) dan 'signal' (tahan sampai TP3)
+        harus menghasilkan angka berbeda - kalau tidak, pilihan model
+        exit diam-diam diabaikan."""
+        df = make_df(self._tp_then_retrace_prices())
+        ladder = compare_exit_mgmt(df, market='stock', timeframe='60',
+                                   horizon=40, cooldown_bars=12,
+                                   fee_pct=0.3, exit_model='ladder')
+        signal = compare_exit_mgmt(df, market='stock', timeframe='60',
+                                   horizon=40, cooldown_bars=12,
+                                   fee_pct=0.3, exit_model='signal')
+        assert ladder['trades_on'] != signal['trades_on'], \
+            "model exit tidak berpengaruh - '--exit-model' diabaikan"

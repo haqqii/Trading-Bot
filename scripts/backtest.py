@@ -26,16 +26,46 @@ import pandas as pd
 from config.settings import INTERVAL_TO_KEY
 
 
-def fetch_df(ticker: str, interval: str, period: str) -> pd.DataFrame | None:
-    """Ambil OHLCV historis lewat yfinance langsung (bukan limiter bot)."""
+def fetch_df(ticker: str, interval: str, period: str | None,
+             start: str | None = None,
+             end: str | None = None) -> pd.DataFrame | None:
+    """Ambil OHLCV historis lewat yfinance langsung (bukan limiter bot).
+
+    start/end dipakai untuk mengukur JENDELA WAKTU tertentu - `period`
+    selalu memberi periode terakhir (mis. 90d terakhir), jadi untuk
+    menguji apakah hasil ukur berlaku di periode lain perlu rentang
+    tanggal eksplisit.
+    """
     import yfinance as yf
 
-    df = yf.Ticker(ticker).history(interval=interval, period=period,
-                                   auto_adjust=False)
+    ticker_obj = yf.Ticker(ticker)
+    if start or end:
+        df = ticker_obj.history(interval=interval, start=start, end=end,
+                                auto_adjust=False)
+    else:
+        df = ticker_obj.history(interval=interval, period=period,
+                                auto_adjust=False)
     if df.empty:
         return None
     df = df.rename(columns=str.title)
     return df[['Open', 'High', 'Low', 'Close', 'Volume']].dropna()
+
+
+def resolve_exit_model(args: argparse.Namespace) -> str:
+    """Model exit yang dipakai untuk simulasi.
+
+    Default A/B aturan keluar dan gerbang: 'ladder' (partial profit di
+    TP1/TP2). Tapi kalau user menyebut --exit-model eksplisit, itu yang
+    dipakai - termasuk saat A/B. Sebelumnya pilihan itu diabaikan kalau
+    --compare exit, jadi aturan keluar TIDAK bisa diukur dengan model
+    'signal' (tahan 100% sampai TP3/SL) - padahal itu model yang paling
+    sesuai dengan bot live, yang tidak pernah partial.
+    """
+    if args.exit_model:
+        return str(args.exit_model)
+    if args.compare in ('exit', 'gate'):
+        return 'ladder'
+    return 'tp1'
 
 
 def parse_args() -> argparse.Namespace:
@@ -46,6 +76,12 @@ def parse_args() -> argparse.Namespace:
                    help='Daftar ticker dipisah koma (BTC-USD atau BBCA.JK)')
     p.add_argument('--interval', default='1h')
     p.add_argument('--period', default='90d')
+    p.add_argument('--start', default=None,
+                   help='Awal jendela (YYYY-MM-DD). Dipakai bareng '
+                        '--end untuk mengukur periode tertentu, bukan '
+                        "periode terakhir.")
+    p.add_argument('--end', default=None,
+                   help='Akhir jendela (YYYY-MM-DD)')
     p.add_argument('--horizon', type=int, default=40,
                    help='Bar maksimum simulasi maju untuk mencari TP1/SL')
     p.add_argument('--cooldown', type=int, default=12,
@@ -85,41 +121,61 @@ def parse_args() -> argparse.Namespace:
                    help=('Pakai aturan gerbang tren yang sama dengan bot live '
                          '(utils/strategy): di timeframe harian hanya sinyal '
                          'SELL saat tren harian naik'))
-    p.add_argument('--exit-model', choices=['tp1', 'signal', 'ladder'], default='tp1',
+    p.add_argument('--exit-model', choices=['tp1', 'signal', 'ladder'], default=None,
                    help=("Model exit simulasi: 'tp1' (keluar di TP1, model lama), "
-                         "'signal' (tahan sampai TP3/SL) atau 'ladder' "
-                         "(partial profit di TP1/TP2 - paling dekat dengan bot)"))
+                         "'signal' (tahan sampai TP3/SL - paling sesuai dengan bot "
+                         "live, yang tidak_partial) atau 'ladder' (partial profit "
+                         "di TP1/TP2)"))
+    p.add_argument('--allow-overlapping', action='store_true',
+                   help=("Bolehkan beberapa posisi terbuka untuk satu ticker "
+                         "sekaligus. Default: TIDAK - bot live cuma satu "
+                         "posisi per aset, jadi posisi tumpang tindih bikin "
+                         "expectancy per trade kelihatan lebih bagus dari "
+                         "kenyataannya (trade-nya saling berkorelasi)."))
+    p.add_argument('--fill', choices=['next_open', 'close'], default='next_open',
+                   help=("Harga isi posisi. 'next_open' (default): isi di OPEN "
+                         "bar setelah bar sinyal - yang bisa terjadi di dunia "
+                         "nyata, karena close bar sinyal baru diketahui setelah "
+                         "bar itu selesai. 'close': isi di close bar sinyal "
+                         "(asumsi lama, optimistic)."))
     return p.parse_args()
 
 
 def main() -> int:
     args = parse_args()
     from utils.backtest import (
+        find_data_problems,
         run_backtest, summarize, compare_features, compare_regime_gate,
         compare_exit_mgmt, compare_gate,
     )
 
     fee_pct = args.fee if args.fee is not None else (0.30 if args.market == 'stock' else 0.16)
     timeframe = INTERVAL_TO_KEY.get(args.interval, '60')
-    # A/B aturan keluar dan gerbang memakai model 'ladder' (partial profit
-    # di TP1/TP2), karena di model itu efeknya terlihat paling dekat dengan
-    # pemakaian bot.
-    exit_model = 'ladder' if args.compare in ('exit', 'gate') else args.exit_model
+    exit_model = resolve_exit_model(args)
     # Gerbang tren: 'with' (searah tren), 'counter' (berlawanan), atau None
-    htf_align = None
+    # htf_align berisi string 'with' / 'counter' / None (lihat run_backtest)
+    htf_align: str | None = None
     if args.htf_counter:
         htf_align = 'counter'
     elif args.htf_align:
-        htf_align = True
+        htf_align = 'with'
 
     arms: dict[str, list[pd.DataFrame]] = {}
     raw_trades = 0
 
     for ticker in [t.strip() for t in args.tickers.split(',') if t.strip()]:
         print(f"\n=== {ticker} [{args.interval} / {args.period}] ===")
-        df = fetch_df(ticker, args.interval, args.period)
+        df = fetch_df(ticker, args.interval, args.period,
+                     start=args.start, end=args.end)
         if df is None or len(df) < 150:
             print(f"  Data tidak cukup ({0 if df is None else len(df)} bar), lewati.")
+            continue
+        # Penjaga kualitas data: seri dengan lonjakan harga > 300% (skala
+        # harga berubah) atau seri beku (ticker delist) bikin hasil ukur
+        # tidak trustworthy - tickernya dilewati, bukan dihitung diam-diam.
+        problems = find_data_problems(df)
+        if problems:
+            print(f"  Data {ticker} bermasalah ({'; '.join(problems)}) - dilewati.")
             continue
         print(f"  {len(df)} bar, horizon {args.horizon} bar, fee {fee_pct}%/putaran")
 
@@ -128,6 +184,8 @@ def main() -> int:
             trades = run_backtest(df, args.market, timeframe,
                                   args.horizon, args.cooldown,
                                   exit_model=exit_model,
+                                  allow_overlapping=args.allow_overlapping,
+                                  fill=args.fill,
                                   min_quality=args.min_quality,
                                   long_only=bool(args.long_only),
                                   htf_align=htf_align,
@@ -144,7 +202,9 @@ def main() -> int:
             raw_trades += len(result['v2_trades'])
         elif args.compare == 'regime':
             result = compare_regime_gate(df, args.market, timeframe,
-                                          args.horizon, args.cooldown, fee_pct)
+                                          args.horizon, args.cooldown, fee_pct,
+                                          allow_overlapping=args.allow_overlapping,
+                                          fill=args.fill)
             table = result['dengan_regime']
             pairs = [('tanpa_regime', result['tanpa_regime']),
                      ('dengan_regime', result['dengan_regime'])]
@@ -153,6 +213,8 @@ def main() -> int:
             result = compare_gate(df, args.market, timeframe,
                                   args.horizon, args.cooldown, fee_pct,
                                   exit_model=exit_model,
+                                  allow_overlapping=args.allow_overlapping,
+                                  fill=args.fill,
                                   min_quality=args.min_quality or 'STRONG',
                                   long_only=True if args.long_only is None
                                   else args.long_only,
@@ -164,7 +226,10 @@ def main() -> int:
             raw_trades += len(result['trades_gerbang'])
         else:
             result = compare_exit_mgmt(df, args.market, timeframe,
-                                       args.horizon, args.cooldown, fee_pct)
+                                       args.horizon, args.cooldown, fee_pct,
+                                       exit_model=exit_model,
+                                       allow_overlapping=args.allow_overlapping,
+                                       fill=args.fill)
             table = result['dengan_exit_mgmt']
             pairs = [('tanpa_exit_mgmt', result['tanpa_exit_mgmt']),
                      ('dengan_exit_mgmt', result['dengan_exit_mgmt'])]

@@ -242,7 +242,8 @@ def _exit_fill_price(stop_level: float, close: float, is_short: bool) -> float:
 def simulate_exit(df: pd.DataFrame, i: int, direction: str,
                   entry: float, tp1: float, tp2: float, tp3: float,
                   sl: float, atr: float, horizon: int,
-                  manage_exit: bool) -> tuple[str, float, int]:
+                  manage_exit: bool,
+                  trailing: bool = True) -> tuple[str, float, int]:
     """Simulasi keluar seperti bot live: posisi ditahan sampai TP3/SL/timeout.
 
     Bot tidak menutup posisi di TP1 - dia cuma memberi tahu, lalu SL
@@ -277,9 +278,13 @@ def simulate_exit(df: pd.DataFrame, i: int, direction: str,
         if sl_level:
             hit_sl = high >= sl_level if is_short else low <= sl_level
             if hit_sl:
-                if tp2_hit:
+                # 'beakeven'/'trailing' cuma berlaku kalau SL benar-benar
+                # digeser. Tanpa aturan keluar, SL tetap di level awal -
+                # exit-nya 'sl' walau harga sempat kena TP1. Label yang
+                # salah bikin lengan A/B ini sulit dibandingkan.
+                if manage_exit and tp2_hit and trailing:
                     reason = 'trailing'
-                elif tp1_hit:
+                elif manage_exit and tp1_hit:
                     reason = 'beakeven'
                 else:
                     reason = 'sl'
@@ -292,7 +297,8 @@ def simulate_exit(df: pd.DataFrame, i: int, direction: str,
                 if manage_exit:
                     sl_level = update_sl(sl_level, entry, direction,
                                          {'tp1': True, 'tp2': False},
-                                         close, atr, tp1=tp1)
+                                         close, atr, tp1=tp1,
+                                         trailing=trailing)
 
         if not tp2_hit:
             hit = low <= tp2 if is_short else high >= tp2
@@ -304,7 +310,8 @@ def simulate_exit(df: pd.DataFrame, i: int, direction: str,
                     anchor = low if is_short else high
                     sl_level = update_sl(sl_level, entry, direction,
                                          {'tp1': True, 'tp2': True},
-                                         anchor, atr, tp1=tp1)
+                                         anchor, atr, tp1=tp1,
+                                         trailing=trailing)
 
         hit3 = low <= tp3 if is_short else high >= tp3
         if hit3:
@@ -317,11 +324,14 @@ def simulate_exit(df: pd.DataFrame, i: int, direction: str,
 def simulate_ladder(df: pd.DataFrame, i: int, direction: str,
                     entry: float, tp1: float, tp2: float, tp3: float,
                     sl: float, atr: float, horizon: int,
-                    manage_exit: bool) -> tuple[str, float, float, int]:
+                    manage_exit: bool,
+                    trailing: bool = True) -> tuple[str, float, float, int]:
     """Simulasi ladder: jual 1/3 di TP1, 1/3 di TP2, sisanya di TP3/SL.
 
-    Ini yang paling dekat dengan kenyataan bot: pesan TP1/TP2/TP3
-    dipakai untuk menutup sebagian posisi, sisanya ikut aturan SL.
+    Bot live TIDAK pernah menyuruh partial close - dia hanya memberi tahu
+    TP1/TP2 lalu menahan posisi sampai TP3/SL. Jadi model ini bukan
+    gambaran bot; model 'signal' (tahan 100% sampai TP3/SL) yang paling
+    sesuai. Ladder dipakai sebagai perbandingan A/B.
 
     `manage_exit` menyalakan SL bergerak (breakeven setelah TP1, trailing
     setelah TP2) - bedanya dengan model tanpa aturan keluar inilah yang
@@ -355,9 +365,11 @@ def simulate_ladder(df: pd.DataFrame, i: int, direction: str,
             hit_sl = high >= sl_level if is_short else low <= sl_level
             if hit_sl:
                 realized += remaining * ret(_exit_fill_price(sl_level, close, is_short))
-                if tp2_hit:
+                # Lihat catatan di simulate_exit: 'beakeven'/'trailing' cuma
+                # berlaku kalau SL benar-benar digeser (manage_exit=True).
+                if manage_exit and tp2_hit and trailing:
                     reason = 'trailing'
-                elif tp1_hit:
+                elif manage_exit and tp1_hit:
                     reason = 'beakeven'
                 else:
                     reason = 'sl'
@@ -370,7 +382,8 @@ def simulate_ladder(df: pd.DataFrame, i: int, direction: str,
             if manage_exit:
                 sl_level = update_sl(sl_level, entry, direction,
                                      {'tp1': True, 'tp2': False},
-                                     close, atr, tp1=tp1)
+                                     close, atr, tp1=tp1,
+                                     trailing=trailing)
 
         if not tp2_hit and (low <= tp2 if is_short else high >= tp2):
             tp2_hit = True
@@ -380,7 +393,8 @@ def simulate_ladder(df: pd.DataFrame, i: int, direction: str,
                 anchor = low if is_short else high
                 sl_level = update_sl(sl_level, entry, direction,
                                      {'tp1': True, 'tp2': True},
-                                     anchor, atr, tp1=tp1)
+                                     anchor, atr, tp1=tp1,
+                                     trailing=trailing)
 
         if (low <= tp3) if is_short else (high >= tp3):
             realized += remaining * ret(tp3)
@@ -501,17 +515,35 @@ def run_backtest(df: pd.DataFrame, market: str = 'stock', timeframe: str = '60',
                  exit_model: str = 'tp1',
                  min_quality: Optional[str] = None,
                  long_only: bool = False,
-                 htf_align: bool = False,
+                 htf_align: Optional[str] = None,
                  max_sl_pct: Optional[float] = None,
                  momentum_guard: Optional[float] = None,
                  signal_types: Optional[List[str]] = None,
                  trend_gate: bool = False,
-                 signals: Optional[List[Dict[str, Any]]] = None
+                 signals: Optional[List[Dict[str, Any]]] = None,
+                 manage_exit: Optional[bool] = None,
+                 trailing: bool = True,
+                 allow_overlapping: bool = False,
+                 fill: str = 'next_open'
                  ) -> List[Dict[str, Any]]:
     """Jalankan mesin sinyal bar demi bar; kembalikan daftar trade.
 
     features: flag mesin yang di-set selama backtest lalu dikembalikan ke
     semula (untuk A/B - lihat set_features di signal_service).
+
+    manage_exit: hidup/matikan aturan SL bergerak (breakeven setelah TP1,
+    trailing setelah TP2). Kalau None, diambil dari `features` kalau ada,
+    else dari FEATURES['exit_mgmt'].
+
+    trailing: kalau False, trailing stop setelah TP2 dimatikan - SL tetap
+    terkunci di harga entry (profit aman) tapi winner tidak dipotong.
+    Berlaku hanya kalau manage_exit aktif.
+
+    PENTING: nilainya harus sudah diketahui SEBELUM collect_signals()
+    dipanggil. collect_signals() mengembalikan flag fitur ke nilai semula
+    di blok finally-nya, jadi kalau manage_exit dibaca dari FEATURES
+    SESUDAH itu, kedua lengan A/B dapat nilai yang sama dan
+    perbandingannya jadi no-op (hasil kedua lengan identik).
 
     min_quality / long_only / htf_align: gerbang sinyal - sinyal yang tidak
     lolos dilewati SEBELUM pembukuan cooldown, meniru bot live yang tidak
@@ -545,14 +577,29 @@ def run_backtest(df: pd.DataFrame, market: str = 'stock', timeframe: str = '60',
     - 'tp1'    : keluar penuh di TP1 atau SL (model lama, tidak dipakai
                  untuk mengukur aturan keluar).
     - 'signal' : ditahan sampai TP3/SL/timeout, seperti bot live.
-    - 'ladder' : jual 1/3 di TP1, 1/3 di TP2, sisanya di TP3/SL - paling
-                 dekat dengan pemakaian bot (partial profit saat TP kena).
+    - 'ladder' : jual 1/3 di TP1, 1/3 di TP2, sisanya di TP3/SL. Bot live
+                 tidak pernah partial close, jadi model ini perbandingan
+                 saja - bukan gambaran bot.
     """
+    # manage_exit harus ditangkap di sini, sebelum collect_signals()
+    # mengembalikan flag fitur ke nilai semula (lihat docstring).
+    if manage_exit is None:
+        manage_exit = (features.get('exit_mgmt', FEATURES['exit_mgmt'])
+                       if features else FEATURES['exit_mgmt'])
+
     if signals is None:
         signals = collect_signals(df, market, timeframe, features)
 
     trades: List[Dict[str, Any]] = []
     last_fire: Dict[str, int] = {}  # direction -> bar index terakhir sinyal
+    # Bar terakhir posisi yang masih hidup. Bot live cuma punya satu posisi
+    # per aset: sinyal baru untuk aset yang sama akan mengganti posisi
+    # lamanya ditutup), bukan ditumpuk. Dulu harness cuma pakai cooldown
+    # (12 bar) sementara horizon 40 bar - jadi sampai 4 posisi tumpang
+    # tindih untuk satu ticker, semuanya mengikuti harga yang sama.
+    # Expectancy per trade jadi overweight (trade-nya saling
+    # berkorelasi sempurna) dan total PnL bukan kurva ekuitas.
+    position_open_until = -1
     for sig in signals:
         i = sig['bar']
         direction = sig['signal']
@@ -602,12 +649,41 @@ def run_backtest(df: pd.DataFrame, market: str = 'stock', timeframe: str = '60',
                 if direction == 'SELL' and mom > momentum_guard:
                     continue
 
+        # Posisi sebelumnya masih hidup? Kalau iya, sinyal ini diabaikan -
+        # bot live tidak membuka posisi kedua untuk aset yang sama.
+        #
+        # Dicek SEBELUM cooldown, sama seperti filter yang lain: sinyal yang
+        # diabaikan tidak boleh menelan slot cooldown. Kalau tidak, sinyal
+        # berikutnya (yang sebenarnya boleh diambil) ikut terblokir cooldown
+        # dan jumlah trade-nya jadi terlalu sedikit.
+        if not allow_overlapping and i < position_open_until:
+            continue
+
         if i - last_fire.get(direction, -9999) < cooldown_bars:
             continue
         last_fire[direction] = i
 
+        # Harga isi (fill). Sinyal dihitung dari data bar i, jadi close bar i
+        # baru diketahui setelah bar itu selesai - user menerima notifikasi
+        # setelah itu dan mengisi di bar BERIKUTNYA. Mengisi di close bar i
+        # itu asumsi yang tak mungkin terjadi dan terlalu optimistic.
+        #
+        # Default: isi di OPEN bar i+1. Jarak TP/SL (dihitung dari ATR)
+        # tetap sama, cuma dipindah mengikuti harga isi sebenarnya.
+        tp1 = sig['tp1']
+        tp2 = sig['tp2']
+        tp3 = sig['tp3']
+        if fill == 'next_open' and i + 1 < len(df):
+            fill_price = float(df['Open'].iloc[i + 1])
+            shift = fill_price - price
+            price = fill_price
+            tp1 += shift
+            tp2 += shift
+            tp3 += shift
+            sl += shift
+
         m = get_tPSL_multipliers(timeframe)
-        tp1_ret = (sig['tp1'] - price) / price * 100
+        tp1_ret = (tp1 - price) / price * 100
         if direction == 'SELL':
             tp1_ret = -tp1_ret
         sl_ret = (sl - price) / price * 100
@@ -616,6 +692,9 @@ def run_backtest(df: pd.DataFrame, market: str = 'stock', timeframe: str = '60',
 
         trade: Dict[str, Any] = {
             'bar': i,
+            # Harga isi sebenarnya (bukan close bar sinyal),
+            # dicatat biar gap-nya kelihatan.
+            'entry_price': price,
             'signal': direction,
             'signal_type': sig.get('signal_type', direction),
             'quality': sig['quality'],
@@ -634,7 +713,7 @@ def run_backtest(df: pd.DataFrame, market: str = 'stock', timeframe: str = '60',
                 df, i, direction, price, sig['atr'],
                 float(sig.get('stop_atr', 2.0)), float(sig.get('trail_atr', 3.0)),
                 horizon)
-            risk = abs(sig['sl'] - price) or sig['atr']
+            risk = abs(sl - price) or sig['atr']
             if direction == 'SELL':
                 r_mult = (price - exit_price) / risk
             else:
@@ -651,9 +730,9 @@ def run_backtest(df: pd.DataFrame, market: str = 'stock', timeframe: str = '60',
         elif exit_model == 'signal':
             reason, exit_price, bars = simulate_exit(
                 df, i, direction, price,
-                sig['tp1'], sig['tp2'], sig['tp3'],
+                tp1, tp2, tp3,
                 sl, sig['atr'], horizon,
-                manage_exit=FEATURES['exit_mgmt'])
+                manage_exit=manage_exit, trailing=trailing)
             risk = abs(sl - price)
             if direction == 'SELL':
                 r_mult = (price - exit_price) / risk if risk else 0.0
@@ -671,9 +750,9 @@ def run_backtest(df: pd.DataFrame, market: str = 'stock', timeframe: str = '60',
         elif exit_model == 'ladder':
             reason, realized, r_mult, bars = simulate_ladder(
                 df, i, direction, price,
-                sig['tp1'], sig['tp2'], sig['tp3'],
+                tp1, tp2, tp3,
                 sl, sig['atr'], horizon,
-                manage_exit=FEATURES['exit_mgmt'])
+                manage_exit=manage_exit, trailing=trailing)
             trade.update({
                 'outcome': reason,
                 'bars': bars,
@@ -683,9 +762,12 @@ def run_backtest(df: pd.DataFrame, market: str = 'stock', timeframe: str = '60',
             })
         else:
             outcome, bars = simulate_outcome(df, i, direction,
-                                             sig['tp1'], sl, horizon)
+                                             tp1, sl, horizon)
             trade.update({'outcome': outcome, 'bars': bars})
 
+        # Posisi ini tutup di bar i+bars - sinyal berikutnya baru boleh
+        # diambil setelah itu (bot live cuma satu posisi per aset).
+        position_open_until = i + bars
         trades.append(trade)
     return trades
 
@@ -711,9 +793,9 @@ def summarize(trades: List[Dict[str, Any]], fee_pct: float = 0.0) -> pd.DataFram
         if live_model:
             return float(t.get('exit_ret_pct', 0.0)) - fee_pct
         if t['outcome'] == 'tp1':
-            return t['tp1_ret_pct'] - fee_pct
+            return float(t['tp1_ret_pct'] - fee_pct)
         if t['outcome'] == 'sl':
-            return t['sl_ret_pct'] - fee_pct
+            return float(t['sl_ret_pct'] - fee_pct)
         return 0.0
 
     def is_win(t: Dict[str, Any]) -> bool:
@@ -729,7 +811,7 @@ def summarize(trades: List[Dict[str, Any]], fee_pct: float = 0.0) -> pd.DataFram
             # tercatat 'sl' di satu lengan A/B dan 'beakeven' di lengan
             # lain - win rate-nya jadi tidak bisa dibandingkan.
             return float(t.get('exit_ret_pct', 0.0)) > 0
-        return t['outcome'] == 'tp1'
+        return bool(t['outcome'] == 'tp1')
 
     def is_loss(t: Dict[str, Any]) -> bool:
         if live_model:
@@ -738,11 +820,19 @@ def summarize(trades: List[Dict[str, Any]], fee_pct: float = 0.0) -> pd.DataFram
             # Semua exit yang sudah menutup posisi masuk hitungan: yang
             # tutup di profit = win, sisanya (rugi atau impas) = loss.
             return float(t.get('exit_ret_pct', 0.0)) <= 0
-        return t['outcome'] == 'sl'
+        return bool(t['outcome'] == 'sl')
 
     rows = []
     df = pd.DataFrame(trades)
     df['pnl'] = df.apply(pnl, axis=1)
+    # Kurva ekuitas majemuk: tiap trade dipakai modal penuh. 'total_pnl_%'
+    # di bawah cuma menjumlahkan persen, yang jadi tidak sebanding kalau
+    # jumlah tradenya beda - strategi yang lebih sering trade akan terlihat
+    # lebih besar cumulasinya although tiap trade-nya lebih kecil.
+    equity = 1.0
+    for _pnl in df['pnl']:
+        equity *= (1 + _pnl / 100.0)
+    equity_pct = (equity - 1) * 100.0
     if live_model:
         df['win'] = df.apply(is_win, axis=1)
         df['loss'] = df.apply(is_loss, axis=1)
@@ -772,6 +862,9 @@ def summarize(trades: List[Dict[str, Any]], fee_pct: float = 0.0) -> pd.DataFram
             'avg_RR': f"{g['risk_reward'].mean():.2f}",
             'exp_net_%': f"{g['pnl'].mean():+.2f}",
             'total_pnl_%': f"{g['pnl'].sum():+.1f}",
+            # Kurva ekuitas cuma bermakna untuk keseluruhan urutan trade,
+            # bukan per kelompok - jadi di baris kelompok dikosongkan.
+            'equity_%': '-',
         }
         if live_model:
             row['exp_R'] = f"{g['r_multiple'].mean():+.2f}"
@@ -790,6 +883,7 @@ def summarize(trades: List[Dict[str, Any]], fee_pct: float = 0.0) -> pd.DataFram
         'avg_RR': f"{df['risk_reward'].mean():.2f}",
         'exp_net_%': f"{df['pnl'].mean():+.2f}",
         'total_pnl_%': f"{df['pnl'].sum():+.1f}",
+        'equity_%': f"{equity_pct:+.1f}",
     }
     if live_model:
         total['exp_R'] = f"{df['r_multiple'].mean():+.2f}"
@@ -800,7 +894,9 @@ def summarize(trades: List[Dict[str, Any]], fee_pct: float = 0.0) -> pd.DataFram
 def compare_features(df: pd.DataFrame, market: str = 'stock',
                      timeframe: str = '60', horizon: int = 40,
                      cooldown_bars: int = 12,
-                     fee_pct: float = 0.0) -> Dict[str, Any]:
+                     fee_pct: float = 0.0,
+                     allow_overlapping: bool = False,
+                     fill: str = 'next_open') -> Dict[str, Any]:
     """A/B: jalankan mesin klasik (semua fitur v2 mati) vs mesin v2.
 
     Returns dict: rekap ter-whittle {'classic', 'v2'} dan trade mentah
@@ -810,9 +906,12 @@ def compare_features(df: pd.DataFrame, market: str = 'stock',
         'htf_trend', 'sr_tpsl', 'vol_gate', 'degraded_cap', 'vwap_crypto',
         'regime_gate', 'exit_mgmt')}
     classic_trades = run_backtest(df, market, timeframe, horizon, cooldown_bars,
-                                  features=classic_flags)
+                                  features=classic_flags,
+                                  allow_overlapping=allow_overlapping,
+                                  fill=fill)
     v2_trades = run_backtest(df, market, timeframe, horizon, cooldown_bars,
-                             features=None)
+                             features=None,
+                             allow_overlapping=allow_overlapping, fill=fill)
     return {
         'classic': summarize(classic_trades, fee_pct),
         'v2': summarize(v2_trades, fee_pct),
@@ -824,16 +923,20 @@ def compare_features(df: pd.DataFrame, market: str = 'stock',
 def compare_regime_gate(df: pd.DataFrame, market: str = 'stock',
                          timeframe: str = '60', horizon: int = 40,
                          cooldown_bars: int = 12,
-                         fee_pct: float = 0.0) -> Dict[str, Any]:
+                         fee_pct: float = 0.0,
+                         allow_overlapping: bool = False,
+                         fill: str = 'next_open') -> Dict[str, Any]:
     """A/B regime gate (ADX): aturan trend/range aktif vs tidak.
 
     Pakai model exit 'tp1' supaya win rate-nya bisa dibandingkan langsung
     dengan angka yang sudah pernah dilaporkan (klasik vs v2).
     """
     off = run_backtest(df, market, timeframe, horizon, cooldown_bars,
-                       features={'regime_gate': False})
+                       features={'regime_gate': False},
+                       allow_overlapping=allow_overlapping, fill=fill)
     on = run_backtest(df, market, timeframe, horizon, cooldown_bars,
-                      features={'regime_gate': True})
+                      features={'regime_gate': True},
+                      allow_overlapping=allow_overlapping, fill=fill)
     return {
         'tanpa_regime': summarize(off, fee_pct),
         'dengan_regime': summarize(on, fee_pct),
@@ -846,21 +949,74 @@ def compare_exit_mgmt(df: pd.DataFrame, market: str = 'stock',
                       timeframe: str = '60', horizon: int = 40,
                       cooldown_bars: int = 12,
                       fee_pct: float = 0.0,
-                      exit_model: str = 'ladder') -> Dict[str, Any]:
+                      exit_model: str = 'ladder',
+                      allow_overlapping: bool = False,
+                      fill: str = 'next_open') -> Dict[str, Any]:
     """A/B aturan keluar: SL diam vs SL bergerak (breakeven + trailing).
 
     Dua lengan memakai model exit yang sama (ladder: partial profit di
     TP1/TP2), jadi bedanya murni dari aturan SL - bukan dari sinyal entry.
+
+    manage_exit diteruskan eksplisit ke run_backtest. Kalau hanya mengandalkan
+    features={'exit_mgmt': ...}, nilainya sudah dikembalikan ke semula oleh
+    collect_signals() sebelum simulasi exit jalan - jadi kedua lengan dapat
+    nilai yang sama dan hasilnya identik (A/B jadi no-op).
     """
     off = run_backtest(df, market, timeframe, horizon, cooldown_bars,
-                       features={'exit_mgmt': False}, exit_model=exit_model)
+                       features={'exit_mgmt': False}, exit_model=exit_model,
+                       manage_exit=False,
+                       allow_overlapping=allow_overlapping, fill=fill)
     on = run_backtest(df, market, timeframe, horizon, cooldown_bars,
-                      features={'exit_mgmt': True}, exit_model=exit_model)
+                      features={'exit_mgmt': True}, exit_model=exit_model,
+                      manage_exit=True,
+                      allow_overlapping=allow_overlapping, fill=fill)
     return {
         'tanpa_exit_mgmt': summarize(off, fee_pct),
         'dengan_exit_mgmt': summarize(on, fee_pct),
         'trades_off': off,
         'trades_on': on,
+    }
+
+
+def compare_exit_variants(df: pd.DataFrame, market: str = 'stock',
+                          timeframe: str = '60', horizon: int = 40,
+                          cooldown_bars: int = 12,
+                          fee_pct: float = 0.0,
+                          exit_model: str = 'signal',
+                          allow_overlapping: bool = False,
+                          fill: str = 'next_open',
+                          signals: Optional[List[Dict[str, Any]]] = None
+                          ) -> Dict[str, Any]:
+    """A/B/C aturan keluar: SL diam vs SL bergerak vs breakeven-saja.
+
+    - 'diam'      : SL tidak pernah digeser.
+    - 'bergerak'  : breakeven setelah TP1 + trailing stop setelah TP2.
+    - 'breakeven' : breakeven setelah TP1, tapi TIDAK pernah trailing
+                    (profit terkunci, winner tidak dipotong).
+
+    Ketiga lengan memakai model exit, horizon, cooldown dan fee yang sama,
+    jadi bedanya murni dari aturan SL. Perbandingan ini yang dipakai untuk
+    memutuskan default FEATURES['exit_trailing'] (docs/SPEC.md 3.1.1).
+    """
+    diam = run_backtest(df, market, timeframe, horizon, cooldown_bars,
+                        features={'exit_mgmt': False}, exit_model=exit_model,
+                        manage_exit=False, signals=signals,
+                        allow_overlapping=allow_overlapping, fill=fill)
+    bergerak = run_backtest(df, market, timeframe, horizon, cooldown_bars,
+                            features={'exit_mgmt': True}, exit_model=exit_model,
+                            manage_exit=True, trailing=True, signals=signals,
+                            allow_overlapping=allow_overlapping, fill=fill)
+    breakeven = run_backtest(df, market, timeframe, horizon, cooldown_bars,
+                             features={'exit_mgmt': True}, exit_model=exit_model,
+                             manage_exit=True, trailing=False, signals=signals,
+                             allow_overlapping=allow_overlapping, fill=fill)
+    return {
+        'sl_diam': summarize(diam, fee_pct),
+        'sl_bergerak': summarize(bergerak, fee_pct),
+        'breakeven_saja': summarize(breakeven, fee_pct),
+        'trades_diam': diam,
+        'trades_bergerak': bergerak,
+        'trades_breakeven': breakeven,
     }
 
 
@@ -871,20 +1027,28 @@ def compare_gate(df: pd.DataFrame, market: str = 'stock',
                  exit_model: str = 'ladder',
                  min_quality: str = 'STRONG',
                  long_only: bool = True,
-                 htf_align: bool = False) -> Dict[str, Any]:
+                 htf_align: Optional[str] = None,
+                 max_sl_pct: Optional[float] = None,
+                 allow_overlapping: bool = False,
+                 fill: str = 'next_open') -> Dict[str, Any]:
     """A/B gerbang sinyal: semua sinyal vs hanya yang lolos gerbang.
 
     Lengan 'semua' = bot seperti sekarang (kirim semua kandidat).
     Lengan 'gerbang' = hanya sinyal >= min_quality (dan BUY saja kalau
     long_only, dan hanya searah tren HTF kalau htf_align) yang dikirim.
     Model exit sama di dua lengan, jadi bedanya murni dari seleksi entry.
+
+    max_sl_pct ikut diteruskan ke kedua lengan - batas jarak SL harus
+    sama supaya yang dibandingkan cuma seleksi entry-nya.
     """
     semua = run_backtest(df, market, timeframe, horizon, cooldown_bars,
-                         exit_model=exit_model)
+                         exit_model=exit_model, max_sl_pct=max_sl_pct,
+                         allow_overlapping=allow_overlapping, fill=fill)
     gerbang = run_backtest(df, market, timeframe, horizon, cooldown_bars,
                            exit_model=exit_model,
                            min_quality=min_quality, long_only=long_only,
-                           htf_align=htf_align)
+                           htf_align=htf_align, max_sl_pct=max_sl_pct,
+                           allow_overlapping=allow_overlapping, fill=fill)
     return {
         'semua': summarize(semua, fee_pct),
         'gerbang': summarize(gerbang, fee_pct),
