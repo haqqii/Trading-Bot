@@ -85,6 +85,68 @@ VP_VALUE_AREA = 0.70
 # MA50 (merah) buat tren jangka panjang.
 MA_LONG_PERIOD = 50
 
+# Riwayat ekstra yang dimuat di belakang rentang yang ditampilkan.
+#
+# RSI(14), MACD(26+9), BB(20) dan MA50 butuh bar-bar sebelumnya -
+# kalau tidak, garisnya mulai dari tengah chart, bukan dari tepi kiri.
+# TradingView melakukan hal yang sama: memuat history tambahan lalu
+# memotongnya.
+#
+# Nilainya per interval: cukup untuk ~60 bar (MA50 + garis signal MACD).
+_HISTORI_EKTRA_HARI = {
+    '1m': 2,
+    '5m': 2,
+    '15m': 2,
+    '30m': 3,
+    '1h': 5,
+    '4h': 13,
+    '1d': 70,
+}
+
+# Period (jumlah hari) yang dipetakan ke string period yfinance.
+_PERIOD_HARI = {
+    '1d': 1, '2d': 2, '3d': 3, '5d': 5, '7d': 7,
+    '14d': 14, '30d': 30, '60d': 60, '90d': 90,
+}
+
+
+def _fetch_with_history(stock, interval: str, period: str):
+    """Ambil data dengan history ekstra di belakang rentang yang diminta.
+
+    Returns (histori_penuh, batas_potong).
+
+    Indikator (RSI, MACD, Bollinger, MA) dihitung dari histori penuh,
+    lalu histori ekstra dipotong. Hasilnya: garis indikator sudah punya
+    nilai dari bar PERTAMA yang ditampilkan - sama seperti di TradingView,
+    yang memuat history tambahan lalu memotongnya.
+    """
+    import datetime as dt
+
+    hari = _PERIOD_HARI.get(period)
+    ekstra = _HISTORI_EKTRA_HARI.get(interval)
+    if not hari or ekstra is None:
+        # Periode/interval tidak dikenal -> pakai cara biasa.
+        return stock.history(interval=interval, period=period, timeout=15), None
+
+    sekarang = dt.datetime.now(dt.timezone.utc)
+    mulai = sekarang - dt.timedelta(days=hari + ekstra)
+    hist = stock.history(interval=interval, start=mulai, end=sekarang,
+                         timeout=15)
+    if hist is None or hist.empty:
+        return hist, None
+
+    return hist, sekarang - dt.timedelta(days=hari)
+
+
+def _potong_sebuah(series, batas):
+    """Potong Series/array-of-Series ke waktu >= batas."""
+    if batas is None:
+        return series
+    try:
+        return series[series.index >= batas]
+    except (AttributeError, TypeError):
+        return series
+
 # Lebar kolom untuk gambar (px). Telegram compressing foto dan zooming di
 # layar HP, jadi gambar harus besar dan teksnya besar - chart 800px
 # terlalu kecil dibaca di HP.
@@ -856,8 +918,7 @@ class ChartService:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 stock = yf.Ticker(ticker)
-                hist = stock.history(interval=interval, period=period,
-                                    timeout=15)
+                hist, batas = _fetch_with_history(stock, interval, period)
 
             if hist is None or hist.empty or len(hist) < 20:
                 return None
@@ -869,16 +930,42 @@ class ChartService:
             if 'Volume' not in df.columns:
                 df['Volume'] = 0.0
 
+            # Indikator dihitung dari histori PENUH (termasuk bar ekstra di
+            # belakang), lalu dipotong ke rentang yang ditampilkan.
+            # Kalau indikatornya dihitung dari data yang sudah dipotong,
+            # RSI/MACD/BB baru punya nilai setelah ~14/35 bar - jadi
+            # garisnya mulai dari tengah chart, bukan dari tepi kiri.
             close = df['Close']
             bb = calculate_bollinger_bands(close, period=20, std_dev=2)
             rsi = calculate_rsi(close, period=14)
             macd = calculate_macd(close, fast=12, slow=26, signal=9)
             ma = close.rolling(20).mean()
-            # MA panjang (99) - pasangan klasik dengan MA20: oranye untuk
-            # jangka pendek, merah untuk tren jangka panjang. Kalau bar-nya
-            # kurang dari periodenya, garisnya hanya muncul di bagian
-            # kanan (sama seperti di TradingView).
+            # MA panjang (50) - pasangan klasik dengan MA20: oranye untuk
+            # jangka pendek, merah untuk tren jangka panjang.
             ma_long = close.rolling(MA_LONG_PERIOD).mean()
+
+            # Sekarang potong ke rentang yang diminta. History ekstra
+            # sudah dipakai buat menghitung indikator, jadi tidak perlu
+            # ditampilkan.
+            if batas is not None:
+                try:
+                    df = df[df.index >= batas]
+                    close = close[close.index >= batas]
+                    rsi = rsi[rsi.index >= batas]
+                    ma = ma[ma.index >= batas]
+                    ma_long = ma_long[ma_long.index >= batas]
+                    bb = {k: _potong_sebuah(v, batas) for k, v in bb.items()}
+                    macd = {k: _potong_sebuah(v, batas)
+                            for k, v in macd.items()}
+                except (AttributeError, TypeError):
+                    # Indexnya tidak tz-aware -> jangan dipotong, lebih
+                    # baik tampil terlalu banyak daripada tidak tampil.
+                    pass
+            if len(df) < 20:
+                return None
+
+            # Volume profile dihitung dari rentang yang TAMPIL (VPVR =
+            # visible range), bukan dari history ekstra.
             vp = _volume_profile(df) if 'vp' in indicators else None
 
             n = len(df)

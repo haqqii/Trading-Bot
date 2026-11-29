@@ -325,7 +325,8 @@ class TestAdvancedChartRender:
             def __init__(self, ticker):
                 pass
 
-            def history(self, interval=None, period=None, timeout=None):
+            def history(self, interval=None, period=None, timeout=None,
+                        start=None, end=None):
                 return frame.copy()
 
         with patch('yfinance.Ticker', FakeTicker):
@@ -345,7 +346,8 @@ class TestAdvancedChartRender:
             def __init__(self, ticker):
                 pass
 
-            def history(self, interval=None, period=None, timeout=None):
+            def history(self, interval=None, period=None, timeout=None,
+                        start=None, end=None):
                 return frame.copy()
 
         with patch('yfinance.Ticker', FakeTicker):
@@ -366,7 +368,8 @@ class TestAdvancedChartRender:
             def __init__(self, ticker):
                 pass
 
-            def history(self, interval=None, period=None, timeout=None):
+            def history(self, interval=None, period=None, timeout=None,
+                        start=None, end=None):
                 return frame.copy()
 
         with patch('yfinance.Ticker', FakeTicker):

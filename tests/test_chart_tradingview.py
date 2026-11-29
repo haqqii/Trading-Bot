@@ -138,6 +138,79 @@ class TestFormatHelper:
         assert _fmt_signed(0.44, 2) == '0.44'
 
 
+class TestHistoryExtra:
+    """Indikator harus penuh dari bar pertama yang ditampilkan.
+
+    RSI(14)/MACD(26+9)/BB(20)/MA50 butuh bar sebelumnya. Kalau indikator
+    dihitung dari data yang sudah dipotong, garisnya mulai dari tengah
+    chart - dan di HP itu kelihatan seperti bolong di tepi kiri.
+
+    TradingView menyelesaikan dengan memuat history tambahan lalu
+    memotongnya; sama yang dilakukan di sini.
+    """
+
+    def test_ambil_history_lebih_lebar_dari_periode(self):
+        import datetime as dt
+
+        from services import chart_service as cs
+
+        class FakeStock:
+            def __init__(self):
+                self.panggil = {}
+
+            def history(self, interval=None, period=None, timeout=None,
+                        start=None, end=None):
+                self.panggil = dict(start=start, end=end)
+                return pd.DataFrame({'Close': [1.0]},
+                                    index=[pd.Timestamp('2025-01-01')])
+
+        fake = FakeStock()
+        _hist, batas = cs._fetch_with_history(fake, '1h', '5d')
+        assert fake.panggil['start'] is not None, \
+            "harus pakai start/end, bukan period"
+        span = (fake.panggil['end'] - fake.panggil['start']).days
+        assert span > 5, f"riwayat cuma {span} hari, harusnya > 5 (5 + ekstra)"
+        assert (fake.panggil['end'] - batas).days == 5, \
+            "batas potong harus 5 hari sebelum sekarang"
+
+    def test_indikator_dihitung_dari_histori_penuh(self):
+        """Indikator harus dapat lebih banyak bar daripada yang
+        ditampilkan."""
+        from unittest.mock import patch
+
+        import services.chart_service as cs
+
+        frame = _frame(300)
+        n_dilihat = {}
+
+        class FakeTicker:
+            def __init__(self, ticker):
+                pass
+
+            def history(self, interval=None, period=None, timeout=None,
+                        start=None, end=None):
+                return frame.copy()
+
+        asli = cs.calculate_rsi
+        ith = {}
+
+        def pembungkus(prices, *a, **k):
+            ith['jumlah_bar'] = len(prices)
+            return asli(prices, *a, **k)
+
+        with patch.object(cs, 'calculate_rsi', pembungkus), \
+                patch('yfinance.Ticker', FakeTicker):
+            buf = cs.ChartService().generate_price_chart('BTC-USD', '1h', '5d')
+
+        assert buf is not None, "chart gagal dirender"
+        # Bar yang tampil = yang timestamp-nya >= batas (5 hari terakhir).
+        batas = frame.index[-1] - pd.Timedelta(days=5)
+        n_tampil = int((frame.index >= batas).sum())
+        assert ith.get('jumlah_bar', 0) > n_tampil, (
+            f"indikator cuma dapat {ith.get('jumlah_bar')} bar, "
+            f"yang tampil {n_tampil} - history ekstra tidak dipakai")
+
+
 class TestHeaderFormat:
     """Header harus 4 baris dengan format TradingView."""
 
@@ -149,7 +222,8 @@ class TestHeaderFormat:
             def __init__(self, ticker):
                 pass
 
-            def history(self, interval=None, period=None, timeout=None):
+            def history(self, interval=None, period=None, timeout=None,
+                        start=None, end=None):
                 return frame.copy()
 
         with patch('yfinance.Ticker', FakeTicker):

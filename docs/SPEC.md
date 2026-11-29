@@ -718,6 +718,13 @@ Detail yang ditiru:
   (`25, 06:00, 12:00, 18:00, 26, ...`).
 - **Grid** TradingView: garis horizontal tipis, garis vertikal
   putus-putus.
+- **History ekstra dimuat di belakang**. RSI(14), MACD(26+9), BB(20) dan
+  MA50 butuh bar-bar sebelumnya - kalau indikatornya dihitung dari data
+  yang sudah dipotong, garisnya mulai dari tengah chart dan tepi kiri
+  kelihatan bolong. Sekarang Yahoo diambil dengan rentang lebih lebar,
+  indikator dihitung dari histori penuh, lalu bar yang tidak ditampilkan
+  dipotong. Sama seperti TradingView. Volume profile tetap dihitung dari
+  rentang yang tampil (VPVR = *visible range*).
 - **Dua moving average**: MA20 oranye (tren jangka pendek) dan **MA50
   merah** (tren jangka panjang). MA50 butuh 50 bar riwayat, jadi di
   chart 5 hari 1h (120 bar) garisnya masih muncul di ~70 bar terakhir,
