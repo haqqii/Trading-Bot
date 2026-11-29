@@ -1,0 +1,55 @@
+name: Smoke test
+
+# Smoke test = pipeline bot dijalankan dengan data provider sungguhan.
+# Unit test memakai data yang sudah dipotong, jadi tidak bisa menangkap
+# masalah yang muncul hanya di environment nyata: CA bundle usang, token
+# salah bentuk, matplotlib patah, provider berubah bentuk respons.
+#
+# Job ini jalan setiap push ke master supaya masalah ketahuan SEBELUM
+# deploy (deploy = workflow_dispatch, jadi selalu manual).
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-master
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+
+    env:
+      # Kalau secret ini belum diisi, cek token dilewati (SKIP) dan job
+      # tetap jalan. Token bot yang dipakai produksi ada di VM (.env),
+      # bukan di sini.
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # 3.10 = versi Python di VM produksi (sama seperti test.yml).
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -r requirements-test.txt
+
+      - name: Smoke test (data live)
+        id: smoke
+        run: python scripts/smoke_test.py
+
+      # Kalau yang gagal bagian yang butuh jaringan, cek versi offline
+      # untuk memisahkan "kode rusak" dari "provider sedang bermasalah".
+      - name: Smoke test offline (diagnostik)
+        if: ${{ always() && steps.smoke.outcome == 'failure' }}
+        run: python scripts/smoke_test.py --offline

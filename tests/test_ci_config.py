@@ -39,14 +39,14 @@ def _step_names(workflow):
 
 
 class TestWorkflowsValid:
-    @pytest.mark.parametrize("name", ["test.yml", "deploy.yml"])
+    @pytest.mark.parametrize("name", ["test.yml", "deploy.yml", "smoke.yml"])
     def test_yaml_valid(self, name):
         workflow = _load(name)
         assert workflow, f"{name} kosong"
         assert 'jobs' in workflow, f"{name} tidak punya jobs"
 
     def test_semua_step_punya_nama_atau_uses(self):
-        for name in ("test.yml", "deploy.yml"):
+        for name in ("test.yml", "deploy.yml", "smoke.yml"):
             for step in _steps(_load(name)):
                 assert step.get('name') or step.get('uses'), \
                     f"{name}: step tanpa nama dan tanpa uses"
@@ -124,6 +124,58 @@ class TestDeployWorkflow:
         run = " ".join(str(s.get('run', '')) for s in _steps(_load('deploy.yml')))
         assert 'grep -qE' in run and '[0-9a-f]' in run, \
             "SHA yang di-deploy harus divalidasi"
+
+    def test_smoke_test_jalan_sebelum_deploy(self):
+        """Smoke test (data live) harus gerbang sebelum deploy.
+
+        Unit test memakai data yang sudah dipotong, jadi config rusak
+        (CA bundle usang di server, token salah bentuk, toggle notifikasi
+        tidak dihormati) baru ketahuan setelah bot jalan di produksi.
+        """
+        steps = _steps(_load('deploy.yml'))
+        idx_smoke = None
+        idx_deploy = None
+        for i, step in enumerate(steps):
+            run = str(step.get('run', '')) + str(step.get('name', ''))
+            if 'smoke_test.py' in run and '--offline' not in run \
+                    and idx_smoke is None:
+                idx_smoke = i
+            if 'bash -s -- deploy' in run and idx_deploy is None:
+                idx_deploy = i
+        assert idx_smoke is not None, \
+            "deploy.yml tidak menjalankan smoke test"
+        assert idx_deploy is not None, "deploy.yml tidak punya langkah deploy"
+        assert idx_smoke < idx_deploy, \
+            "smoke test harus jalan SEBELUM langkah deploy"
+
+
+class TestSmokeWorkflow:
+    """Smoke test harus jalan sendiri, jadi masalah ketahuan tanpa deploy."""
+
+    def test_jalan_setiap_push_ke_master(self):
+        workflow = _load('smoke.yml')
+        on = workflow.get(True) or workflow.get('on') or {}
+        push = on.get('push') or {}
+        assert 'master' in (push.get('branches') or []), \
+            "smoke test harus jalan di setiap push ke master"
+
+    def test_menjalankan_script_smoke(self):
+        run = " ".join(str(s.get('run', '')) for s in _steps(_load('smoke.yml')))
+        assert 'scripts/smoke_test.py' in run, \
+            "smoke.yml harus menjalankan scripts/smoke_test.py"
+
+    def test_punya_diagnostik_offline(self):
+        """Kalau gagal, harus bisa dipisahkan: kode rusak atau provider?"""
+        run = " ".join(str(s.get('run', '')) for s in _steps(_load('smoke.yml')))
+        assert '--offline' in run, \
+            "smoke.yml harus punya langkah diagnostik --offline"
+
+    def test_timeout_ada(self):
+        """Smoke test menyentuh jaringan - harus ada batas waktu."""
+        workflow = _load('smoke.yml')
+        for job in workflow.get('jobs', {}).values():
+            assert job.get('timeout-minutes'), \
+                "job smoke test harus punya timeout-minutes"
 
 
 class TestDeployScripts:

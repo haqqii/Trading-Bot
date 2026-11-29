@@ -53,6 +53,22 @@ jobs:
       - name: Type check (mypy)
         run: python -m mypy .
 
+      # Smoke test dengan data provider sungguhan. Unit test memakai data
+      # yang sudah dipotong, jadi config rusak (CA bundle usang, token
+      # salah bentuk, toggle notifikasi tidak dihormati) baru ketahuan
+      # setelah bot jalan di produksi. Di sini ketahuan sebelum.
+      - name: Smoke test (data live)
+        id: smoke
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: python scripts/smoke_test.py
+
+      # Kalau yang gagal bagian yang butuh jaringan, cek versi offline
+      # untuk memisahkan "kode rusak" dari "provider sedang bermasalah".
+      - name: Smoke test offline (diagnostik)
+        if: ${{ always() && steps.smoke.outcome == 'failure' }}
+        run: python scripts/smoke_test.py --offline
+
       - name: Siapkan SSH
         id: ssh
         env:

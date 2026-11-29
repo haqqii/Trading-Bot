@@ -197,7 +197,7 @@ The bot will:
 
 ## 🧪 Testing
 
-The project has a comprehensive test suite with **1135 tests** covering all major modules.
+The project has a comprehensive test suite with **1173 tests** covering all major modules.
 
 ```bash
 # Run all tests
@@ -228,7 +228,28 @@ python -m pytest tests/ --cov=utils --cov=services --cov=handlers --cov=db
 | `services/stock_service.py` | 26 | Blacklist, routing logic, API keys, fallback |
 | `services/crypto_service.py` | 33 | Yahoo/CoinGecko routing, fallback pairs |
 | `services/chart_service.py` | 29 | TradingView-style advanced chart (VP, RSI, MACD) |
-| **TOTAL** | **1135** | ✅ Semua passing |
+| **TOTAL** | **1173** | ✅ Semua passing |
+
+### 🔥 Smoke test (data live)
+
+Unit test memakai data yang sudah dipotong. Smoke test menjalankan
+pipeline bot dengan **data provider sungguhan** - jadi config rusak
+(CA bundle usang, token salah bentuk, matplotlib patah, provider berubah
+bentuk respons) ketahuan sebelum deploy, bukan sesudah.
+
+```bash
+python scripts/smoke_test.py            # dengan data live
+python scripts/smoke_test.py --offline  # tanpa jaringan
+python scripts/smoke_test.py --json     # output JSON
+```
+
+Status tiap cek: `PASS`, `SKIP` (provider sedang bermasalah - bukan bug
+kode), atau `FAIL` (kode kita yang rusak). Smoke test tidak pernah
+mengirim pesan ke user sungguhan.
+
+Di CI: job `smoke.yml` jalan di setiap push ke `master`, dan
+`deploy.yml` menjalankannya sebagai gerbang sebelum deploy. Lihat
+`docs/SPEC.md` 4.1.1.
 
 ## 📱 How to Use
 

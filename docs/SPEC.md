@@ -741,6 +741,54 @@ ter-resolve di log deploy, jadi kalau ada yang berubah, kelihatan.
 
 `ollama` dihapus dari requirements - tidak ada kode yang memakainya.
 
+`requirements-test.txt` memuat `types-requests` supaya pengecekan tipe
+requests tidak bergantung versi `requests` yang kebetulan terpasang.
+Tanpa stub itu, mypy di laptop bisa buta untuk semua kode yang
+menyentuh requests - error yang sama lolos lokal tapi merah di CI.
+
+### 4.1.1 Smoke test (data live)
+
+Unit test menjawab "apakah kode ini salah untuk data yang sudah
+dipotong". Smoke test (`scripts/smoke_test.py`) menjawab pertanyaan
+yang lain: **apakah pipeline-nya benar-benar jalan di environment baru,
+dengan data dari provider sungguhan.**
+
+Yang diperiksa:
+
+| Cek | Yang jadi ketahuan |
+|---|---|
+| TLS ke `api.telegram.org` | CA bundle runner/server usang - bot di produksi akan gagal diam-diam (URL health check memuat token) |
+| Bentuk token bot | Token salah set / belum diisi |
+| `getMe` | Token ada tapi ditolak Telegram |
+| Data live Yahoo + CoinGecko | Provider berubah bentuk respons, atau daftar pair gagal dimuat |
+| Mesin sinyal dari data live | Indikator rusak oleh data provider |
+| TP/SL dari data live | Level tidak berurutan atau SL di sisi yang salah |
+| Aturan keluar | SL tidak bergerak ke entry setelah TP1 |
+| Notifikasi dirender | Formatter tidak kuat data nyata |
+| Chart dirender | Matplotlib patah di environment baru |
+| Toggle "Alert Favorit" | User yang mematikan toggle tetap dikirimi alert |
+
+Status tiap cek: **PASS**, **SKIP** (butuh provider yang sedang
+bermasalah - bukan bug kode), atau **FAIL** (kode kita yang rusak).
+Provider yang rate limit dilaporkan SKIP, bukan FAIL - kalau tidak, job
+ini jadi noise dan orang lalu mengabaikannya.
+
+Job `smoke.yml` jalan di setiap push ke `master`, dan `deploy.yml`
+menjalankannya sebagai gerbang **sebelum** langkah deploy. Kalau gagal,
+langkah diagnostik `--offline` jalan supaya kelihatan apakah masalahnya
+di kode atau di jaringan.
+
+Dijalankan manual:
+
+```
+python scripts/smoke_test.py            # dengan data live
+python scripts/smoke_test.py --offline  # tanpa jaringan
+python scripts/smoke_test.py --json     # output JSON
+```
+
+Smoke test tidak pernah mengirim pesan ke user sungguhan - semua
+pengiriman lewat bot palsu.
+
 ### 4.2 Verifikasi TLS
 
 Semua koneksi keluar memverifikasi sertifikat. **Health check** ke
