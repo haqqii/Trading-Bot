@@ -196,6 +196,94 @@ async def _send_bot_with_retry(bot, chat_id: int, text: str, retries: int = 5, d
     return False
 
 
+# Batas caption foto Telegram. Caption yang lebih panjang dari ini
+# ditolak Telegram - jadi teksnya dikirim terpisah dari fotonya.
+TELEGRAM_CAPTION_LIMIT = 1024
+
+
+def chart_interval_untuk_tf(tf_key: str, crypto: bool = False):
+    """(interval, period) untuk chart yang ikut di notifikasi.
+
+    Intervalnya sama dengan timeframe sinyalnya, tapi period dibatasi
+    supaya jumlah bar-nya masuk akal: chart 5 menit sebulan = 8640 bar,
+    dan di gambar 900px bar itu cuma jadi gumpalan. TF 4 jam ke atas
+    pakai period panjang karena bar-nya sudah jarang.
+    """
+    if tf_key == '1440':
+        return ('1d', '3mo')
+    if tf_key == '240':
+        return ('4h', '1mo')
+    return ('1h', '5d')
+
+
+def _chart_ticker(ticker: str) -> str:
+    """Normalisasi ticker supaya bisa dipakai Yahoo.
+
+    Crypto di botstored sebagai 'BTC-USD', tapi ticker dari watchlist
+    user bisa datang tanpa suffix - dan Yahoo cuma kenal yang bersuffix.
+    Saham dibiarkan (formatnya 'BBCA.JK').
+    """
+    t = str(ticker or '').strip().upper()
+    if not t or t.endswith('.JK'):
+        return t
+    if not (t.endswith('-USD') or t.endswith('-USDT') or t.endswith('-IDR')):
+        t = f'{t}-USD'
+    return t
+
+
+async def kirim_notif_dengan_chart(app, chat_id: int, msg: str,
+                                   ticker: str, interval: str,
+                                   period: str,
+                                   parse_mode: str = 'Markdown') -> bool:
+    """Kirim notifikasi; kalau chart-nya ada, jadi foto dengan msg sebagai caption.
+
+    Chart gagal (data tidak ada, matplotlib error, Telegram menolak) TIDAK
+    boleh membuat notifikasi hilang - kalau begini, pesan teksnya tetap
+    dikirim. Sinyal yang hilang jauh lebih buruk daripada chart yang
+    hilang.
+    """
+    from services.chart_service import chart_service
+
+    ticker = _chart_ticker(ticker)
+    buf = None
+    try:
+        buf = await asyncio.to_thread(
+            chart_service.generate_price_chart, ticker,
+            interval=interval, period=period)
+    except Exception as e:
+        logger.warning(f"Chart {ticker} gagal dibuat: "
+                       f"{type(e).__name__}: {e}")
+
+    if buf is None:
+        return bool(await _send_bot_with_retry(app.bot, chat_id, msg,
+                                               parse_mode=parse_mode,
+                                               read_timeout=30,
+                                               connect_timeout=30))
+
+    try:
+        if len(msg) <= TELEGRAM_CAPTION_LIMIT:
+            await asyncio.wait_for(
+                app.bot.send_photo(chat_id=chat_id, photo=buf, caption=msg,
+                                   parse_mode=parse_mode),
+                timeout=180)
+        else:
+            # Caption terlalu panjang - foto tanpa caption, teks terpisah.
+            await asyncio.wait_for(
+                app.bot.send_photo(chat_id=chat_id, photo=buf),
+                timeout=180)
+            await _send_bot_with_retry(app.bot, chat_id, msg,
+                                       parse_mode=parse_mode,
+                                       read_timeout=30, connect_timeout=30)
+        return True
+    except Exception as e:
+        logger.warning(f"Gagal kirim chart {ticker}, kirim teks saja: "
+                       f"{type(e).__name__}: {e}")
+        return bool(await _send_bot_with_retry(app.bot, chat_id, msg,
+                                               parse_mode=parse_mode,
+                                               read_timeout=30,
+                                               connect_timeout=30))
+
+
 def get_stock_data_with_fallback(ticker: str, interval: str = '5m', period: str = '3d'):
     """Get stock data with stale cache fallback.
 

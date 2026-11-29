@@ -25,6 +25,8 @@ from utils.formatters import format_unified_stock_notification, escape_md
 from db import db
 
 from handlers.scheduler._common import (
+    kirim_notif_dengan_chart,
+    chart_interval_untuk_tf,
     now_wib,
     TF_TO_INTERVAL,
     SEND_DELAY_SECONDS,
@@ -148,7 +150,14 @@ async def check_favorit_alerts(app):
                         msg += "🎉 Harga sudah menyentuh target!\n"
                         msg += "Saatnya take profit atau hold?"
 
-                        await app.bot.send_message(chat_id=int(uid), text=msg, parse_mode='Markdown')
+                        # Chart ikut: pesannya "take profit atau hold?" -
+                        # itu pertanyaan yang dijawab grafik (tren masih
+                        # naik atau sudah balik). Volume-nya rendah: per
+                        # target yang tercapai, bukan per scan.
+                        interval, period = chart_interval_untuk_tf('60')
+                        await kirim_notif_dengan_chart(
+                            app, int(uid), msg, f"{ticker}.JK",
+                            interval=interval, period=period)
                         logger.info(f"Favorit alert: {ticker} reached target {target_price}")
 
                         # Remove from favorit after alert
@@ -525,10 +534,24 @@ async def check_stock_signals(app):
                                 entry_high=s.get('entry_high', 0),
                                 direction='SHORT' if direction == 'SELL' else 'LONG'
                             )
-                            await app.bot.send_message(
-                                chat_id=int(uid), text=msg, parse_mode='Markdown',
-                                read_timeout=10, connect_timeout=10
-                            )
+                            if quality == 'STRONG':
+                                # Sinyal kualitas STRONG dikasih chart:
+                                # di sinilah user butuh lihat struktur
+                                # tren & level S/R sebelum masuk. Sinyal
+                                # kualitas lain tetap teks saja - volume
+                                # sinyal bisa 40/hari, jadi chart di
+                                # semuanya jadi spam.
+                                interval, period = chart_interval_untuk_tf(tf_key)
+                                await kirim_notif_dengan_chart(
+                                    app, int(uid), msg,
+                                    f"{ticker}.JK",
+                                    interval=interval, period=period)
+                            else:
+                                await app.bot.send_message(
+                                    chat_id=int(uid), text=msg,
+                                    parse_mode='Markdown',
+                                    read_timeout=10, connect_timeout=10
+                                )
                             logger.info(f"[STOCK] Sent {direction} [{tf_key}] for {ticker} to user {uid}")
 
                             # Posisi lama untuk saham yang sama (mis. user

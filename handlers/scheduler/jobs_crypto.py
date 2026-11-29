@@ -23,6 +23,8 @@ from utils.cache import _price_cache
 from utils.rate_limiter import coingecko_can_call_now
 
 from handlers.scheduler._common import (
+    kirim_notif_dengan_chart,
+    chart_interval_untuk_tf,
     now_wib,
     CRYPTO_TF_TO_INTERVAL,
     SEND_DELAY_SECONDS,
@@ -581,10 +583,23 @@ async def check_crypto_signals(app):
                                 usd_idr_rate=await asyncio.to_thread(
                                     crypto_service.get_usd_idr_rate)
                             )
-                            await app.bot.send_message(
-                                chat_id=int(uid), text=msg, parse_mode='Markdown',
-                                read_timeout=10, connect_timeout=10
-                            )
+                            if quality == 'STRONG':
+                                # Sinyal kualitas STRONG dikasih chart:
+                                # di sinilah user butuh lihat struktur
+                                # tren & level S/R sebelum masuk. Sinyal
+                                # kualitas lain tetap teks saja - volume
+                                # sinyal bisa 40/hari, jadi chart di
+                                # semuanya jadi spam.
+                                interval, period = chart_interval_untuk_tf(tf_key)
+                                await kirim_notif_dengan_chart(
+                                    app, int(uid), msg, ticker,
+                                    interval=interval, period=period)
+                            else:
+                                await app.bot.send_message(
+                                    chat_id=int(uid), text=msg,
+                                    parse_mode='Markdown',
+                                    read_timeout=10, connect_timeout=10
+                                )
                             logger.info(f"[CRYPTO] Sent {notif_type} [{tf_key}] for {ticker} to user {uid}")
 
                             # Posisi lama untuk aset yang sama (mis. user
@@ -1330,8 +1345,14 @@ async def check_crypto_favorit_alerts(app):
                         msg += "🎉 Harga sudah menyentuh target!\n"
                         msg += "Saatnya take profit atau hold?"
 
-                        await app.bot.send_message(chat_id=int(uid), text=msg, parse_mode='Markdown')
-                        logger.info(f"Crypto favorit alert: {ticker} reached target {target_price}")
+                        # Chart ikut: pesannya "take profit atau hold?" -
+                        # itu pertanyaan yang dijawab grafik (tren masih
+                        # naik atau sudah balik). Volume-nya rendah: per
+                        # target yang tercapai, bukan per scan.
+                        interval, period = chart_interval_untuk_tf('60')
+                        await kirim_notif_dengan_chart(
+                            app, int(uid), msg, ticker,
+                            interval=interval, period=period)
 
                         # Remove from favorit after alert
                         tickers_to_remove.append(ticker)

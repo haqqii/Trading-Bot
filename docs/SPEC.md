@@ -754,6 +754,48 @@ dengan harga di pesan sinyal.
 Render matplotlib + request Yahoo jalan di `asyncio.to_thread` - kalau
 inline, event loop bot tertahan selama render.
 
+### 3.11.1 Chart di notifikasi
+
+Chart ikut di **dua** jenis notifikasi saja. Choosenya berdasarkan
+frekuensi nyata, bukan tebakan:
+
+| Notifikasi | Frekuensi | Chart? |
+|---|---|---|
+| Sinyal entry (BUY/SELL) | 17–64/hari | **hanya kualitas STRONG** |
+| Rekomendasi pagi + BSJP | 2/hari | tidak |
+| TP1 / TP2 / TP3 / SL / BE | ikut exit (89 posisi masih `open`) | tidak |
+| **Alert "target tercapai"** | per target, bukan per scan | **ya** |
+
+Alasannya:
+
+- **Sinyal entry** = nilai keputusannya paling tinggi (user mau lihat
+  struktur tren & level S/R sebelum masuk), tapi volumenya 40/hari -
+  jadi hanya kualitas **STRONG** yang dikasih chart. Kualitas WEAK dan
+  MODERATE tetap teks saja.
+- **Alert "target tercapai"** = pesannya *"Saatnya take profit atau
+  hold?"* - itu persis pertanyaan yang dijawab grafik. Volume rendah,
+  dan tidak menambah notifikasi baru.
+- **TP/SL** tidak dikasih chart: teksnya sudah jelas ("TP3 kena +4,2%"),
+  frekuensinya tinggi, dan saat exit user butuh aksi cepat - bukan
+  gambar.
+- **Pagi & BSJP** tidak dikasih chart: daftarnya 10 ticker, jadi 10
+  gambar sekaligus = spam. Chart-nya tetap bisa diambil sendiri lewat
+  `/chart` atau tombol 📊 Chart.
+
+Mekanismenya (`handlers/scheduler/_common.py::kirim_notif_dengan_chart`):
+
+- Chart jadi **foto**, pesan notifikasi jadi **caption** - jadi tidak
+  menambah jumlah pesan.
+- Kalau caption > 1024 karakter (batas Telegram), foto dikirim tanpa
+  caption lalu teksnya dikirim terpisah.
+- **Chart gagal tidak boleh membuat notifikasi hilang.** Kalau data
+  tidak ada, matplotlib meledak, atau Telegram menolak foto, pesan
+  teksnya tetap dikirim. Sinyal yang hilang jauh lebih buruk daripada
+  chart yang hilang.
+- Interval chart mengikuti timeframe sinyal, tapi periodnya dibatasi
+  supaya jumlah bar-nya masuk akal (5 menit sebulan = 8640 bar, yang di
+  gambar 900px cuma jadi gumpalan).
+
 ### Commands
 - `/start` - Memulai bot dan menampilkan menu
 - `/sinyal` (alias `/pagi`, `/morning`) - Rekomendasi pagi
