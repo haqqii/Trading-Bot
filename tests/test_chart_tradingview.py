@@ -274,9 +274,14 @@ class TestHeaderFormat:
         assert "THEME['ma_long']" in src
 
     def test_watermark_ada(self):
+        """Tag bot harus ada, di pojok kanan atas panel harga."""
         import services.chart_service as cs
         src = open(cs.__file__, encoding='utf-8').read()
-        assert '@ochobot' in src
+        assert '@Ochobot' in src
+        # Pojok kanan atas: ha='right', va='top', koordinat dekat 1.0
+        assert "ha='right'" in src
+        assert "va='top'" in src
+        assert '0.995, 0.99' in src
 
     def test_badge_indicative_data_ada(self):
         """Badge 'Indicative data' - data kita bukan real-time, jadi

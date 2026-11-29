@@ -1029,10 +1029,10 @@ class ChartService:
 
             self._style_axis(ax_price, right_axis=False)
 
-            # Watermark di tengah panel harga.
-            ax_price.text(0.5, 0.55, '@ochobot', transform=ax_price.transAxes,
-                          fontsize=13, color=THEME['watermark'], ha='center',
-                          va='center', zorder=1)
+            # Tag bot di pojok kanan atas panel harga.
+            ax_price.text(0.995, 0.99, '@Ochobot', transform=ax_price.transAxes,
+                          fontsize=13, color=THEME['watermark'], ha='right',
+                          va='top', zorder=1)
 
             if vp:
                 self._draw_volume_profile(ax_price, vp, n)
