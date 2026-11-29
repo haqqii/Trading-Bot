@@ -140,6 +140,103 @@ def _systemctl_calls(vm):
     return log.read_text().splitlines() if log.exists() else []
 
 
+def test_preflight_lapor_konfigurasi(vm):
+    """Preflight harus menampilkan apa yang akan dipakai, tanpa mengubah
+    apa pun."""
+    # VM palsu harus punya berkas bot, kalau tidak preflight (benar)
+    # melaporkan main.py hilang.
+    (vm["bot"] / "main.py").write_text("print('bot')\n")
+    (vm["bot"] / "requirements.txt").write_text("requests\n")
+
+    result = _run(vm, "preflight")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Preflight OK" in result.stdout, result.stdout
+    assert "main.py   : ada" in result.stdout, result.stdout
+    assert "Remote origin : ada" in result.stdout, result.stdout
+    # Preflight tidak boleh menyentuh service.
+    assert _restarts(vm) == 0
+
+
+def test_preflight_melapor_kalau_bot_tidak_ada(vm):
+    """Kalau main.py hilang, preflight harus gagal dengan pesan jelas."""
+    result = _run(vm, "preflight")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "main.py tidak ada" in result.stdout, result.stdout
+
+
+class TestAutoDetect:
+    """Path bot & nama service harus terdeteksi sendiri.
+
+    Konvensi di server berbeda-beda:
+      - deploy.sh (setup manual)  -> /home/ubuntu/Trading-Bot, service 'ochobot'
+      - deploy/bot-saham.service  -> /home/ubuntu/bot-saham, service 'bot-saham'
+    Script deploy tidak boleh menebak - kalau salah, dia akan cd ke folder
+    yang kosong atau restart service yang tidak ada.
+    """
+
+    @staticmethod
+    def _vm_lain(vm, service, working_dir):
+        """Buat unit palsu dengan nama service & WorkingDirectory tertentu."""
+        stub = vm["bot"] / "stub"
+        (stub / "unit").write_text(
+            f"[Service]\nWorkingDirectory={working_dir}\n"
+            "ExecStart=stub/fakepy main.py\n")
+        # stub systemctl harus membalas 'cat' dengan unit yang benar dan
+        # menolak service lain.
+        (stub / "wrapper.sh").write_text(
+            "#!/bin/sh\n"
+            "systemctl() {\n"
+            "  echo \"systemctl $*\" >> stub/systemctl.log\n"
+            "  case \"$1\" in\n"
+            f"    cat) if [ \"$2\" = '{service}' ]; then cat stub/unit; fi ;;\n"
+            "    is-active) return \"${ACTIVE_RC:-0}\" ;;\n"
+            "    restart) echo restart >> stub/restart.log ;;\n"
+            "    *) return 0 ;;\n"
+            "  esac\n"
+            "}\n"
+            "sudo() { if [ \"$1\" = '-n' ]; then shift; fi; \"$@\"; }\n"
+            '. "' + DEPLOY_SCRIPT.as_posix() + '" "$@"\n'
+        )
+        return vm
+
+    def test_service_terdeteksi_dari_unit(self, vm):
+        """Service 'ochobot' harus dipakai kalau itu yang ada."""
+        vm = self._vm_lain(vm, "ochobot", ".")
+        env = os.environ.copy()
+        env.update({
+            "BOT_DIR": ".", "HEALTH_TIMEOUT": "1", "HEALTH_INTERVAL": "1",
+            "HEALTH_RC": "0", "ACTIVE_RC": "0",
+        })
+        # BOT_DIR dipaksa supaya tes ini fokus ke deteksi SERVICE.
+        hasil = subprocess.run(
+            [BASH, "stub/wrapper.sh", "deploy", vm["sha_v2"]],
+            cwd=vm["bot"], env=env, capture_output=True, text=True)
+        assert hasil.returncode == 0, hasil.stdout + hasil.stderr
+        assert "Servis: ochobot" in hasil.stdout, hasil.stdout
+
+    def test_galat_jelas_kalau_bot_tidak_ada(self, vm):
+        """Kalau bot tidak ketemu, pesannya harus jelas - bukan 'No such
+        file' yang tidakhelpful."""
+        stub = vm["bot"] / "stub"
+        (stub / "wrapper.sh").write_text(
+            "#!/bin/sh\n"
+            "systemctl() { return 1; }\n"
+            "sudo() { if [ \"$1\" = '-n' ]; then shift; fi; \"$@\"; }\n"
+            '. "' + DEPLOY_SCRIPT.as_posix() + '" "$@"\n'
+        )
+        env = os.environ.copy()
+        env.pop("BOT_DIR", None)
+        env.update({"HEALTH_TIMEOUT": "1", "HEALTH_INTERVAL": "1",
+                    "HEALTH_RC": "0", "ACTIVE_RC": "0"})
+        hasil = subprocess.run(
+            [BASH, "stub/wrapper.sh", "deploy", vm["sha_v2"]],
+            cwd=vm["bot"], env=env, capture_output=True, text=True)
+        assert hasil.returncode == 1, hasil.stdout + hasil.stderr
+        assert "tidak ada unit systemd bot" in hasil.stdout, hasil.stdout
+        assert "SERVICE=" in hasil.stdout, \
+            "pesan harus menjelaskan cara memaksa nama service"
+
+
 def test_deploy_installs_target_commit_and_restarts(vm):
     result = _run(vm, "deploy", vm["sha_v2"])
     assert result.returncode == 0, result.stdout + result.stderr

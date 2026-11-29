@@ -6,31 +6,119 @@
 #   bash deploy/ci-deploy.sh rollback        -> kembalikan ke commit sebelumnya
 set -eu
 
-BOT_DIR="${BOT_DIR:-/home/ubuntu/bot-saham}"
-SERVICE="${SERVICE:-bot-saham}"
-STATE_FILE="$BOT_DIR/data/.last_deployed_sha"
+# Path dan nama service TIDAK seragam antar VM:
+#   - deploy.sh (setup manual)  -> /home/ubuntu/Trading-Bot, service 'ochobot'
+#   - deploy/bot-saham.service  -> /home/ubuntu/bot-saham, service 'bot-saham'
+# Karena script ini dipakai workflow yang tidak boleh menebak, keduanya
+# DIDETEKSI dari isi unit systemd. Env BOT_DIR/SERVICE tetap bisa
+# dipakai untuk memaksa.
+BOT_DIR="${BOT_DIR:-}"
+SERVICE="${SERVICE:-}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-150}"
 HEALTH_INTERVAL="${HEALTH_INTERVAL:-10}"
 MODE="${1:-deploy}"
 TARGET_SHA="${2:-}"
 
+log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
+
+# Nama kandidat service, urut dari yang paling mungkin.
+SERVICE_KANDIDAT="bot-saham ochobot ochobot-trading trading-bot"
+
+# Kandidat lokasi bot.
+DIR_KANDIDAT="/home/ubuntu/bot-saham /home/ubuntu/Trading-Bot /home/ubuntu/trading-bot /opt/ochobot"
+
+# Unit systemd untuk sebuah service (kosong kalau tidak ada).
+_unit_isi() {
+    systemctl cat "$1" 2>/dev/null || true
+}
+
+# Path bot dari unit: WorkingDirectory lebih dulu, lalu dirname dari
+# ExecStart.
+_dir_dari_unit() {
+    _unit_isi "$1" \
+        | grep -m1 '^WorkingDirectory=' \
+        | sed 's|^WorkingDirectory=||' \
+        | sed 's|/*$||' \
+        | grep -v '^$' || true
+}
+
+# Deteksi service: yang pertama unitnya ada.
+_deteksi_service() {
+    if [ -n "$SERVICE" ]; then
+        echo "$SERVICE"
+        return 0
+    fi
+    for nama in $SERVICE_KANDIDAT; do
+        if _unit_isi "$nama" | grep -q '^ExecStart='; then
+            echo "$nama"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Deteksi path bot: dari unit dulu, lalu dari kandidat direktori.
+_deteksi_dir() {
+    if [ -n "$BOT_DIR" ]; then
+        echo "$BOT_DIR"
+        return 0
+    fi
+    dari_unit=$(_dir_dari_unit "$SERVICE")
+    if [ -n "$dari_unit" ] && [ -f "$dari_unit/main.py" ]; then
+        echo "$dari_unit"
+        return 0
+    fi
+    for d in $DIR_KANDIDAT; do
+        if [ -f "$d/main.py" ]; then
+            echo "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if ! SERVICE=$(_deteksi_service); then
+    log "ERROR: tidak ada unit systemd bot di server ini."
+    log "  Dicoba: $SERVICE_KANDIDAT"
+    log "  Kalau nama service-nya lain, jalankan dengan: SERVICE=<nama> bash ci-deploy.sh ..."
+    exit 1
+fi
+
+if ! BOT_DIR=$(_deteksi_dir); then
+    log "ERROR: folder bot tidak ditemukan."
+    log "  Dicoba: $DIR_KANDIDAT"
+    log "  Kalau posisinya lain, jalankan dengan: BOT_DIR=<path> bash ci-deploy.sh ..."
+    exit 1
+fi
+
+STATE_FILE="$BOT_DIR/data/.last_deployed_sha"
+
+log "Bot  : $BOT_DIR"
+log "Servis: $SERVICE"
+
 cd "$BOT_DIR"
 mkdir -p data logs
-
-log() { printf '[%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
 
 # Interpreter yang dipakai service (venv atau system python), biar dependency
 # diinstall ke tempat yang sama dengan yang dipakai bot saat jalan.
 service_python() {
-    bin=$(systemctl cat "$SERVICE" 2>/dev/null \
+    bin=$(_unit_isi "$SERVICE" \
         | grep -m1 '^ExecStart=' \
         | sed 's/^ExecStart=//' \
         | awk '{print $1}' || true)
     if [ -n "$bin" ] && [ -x "$bin" ]; then
         echo "$bin"
-    else
-        echo python3
+        return 0
     fi
+    # Unit-nya tidak menyebut python yang bisa dipakai -> pakai venv
+    # di folder bot kalau ada.
+    for c in "$BOT_DIR/venv/bin/python" "$BOT_DIR/.venv/bin/python"; do
+        if [ -x "$c" ]; then
+            echo "$c"
+            return 0
+        fi
+    done
+    echo python3
 }
 
 install_deps() {
@@ -145,6 +233,40 @@ case "$MODE" in
         ;;
     rollback)
         do_rollback
+        ;;
+    preflight)
+        # Cek dulu apa yang akan dipakai, sebelum ada yang diubah. Semua
+        # masalah konfigurasi muncul di sini, bukan di tengah deploy.
+        py=$(service_python)
+        log "Bot       : $BOT_DIR"
+        log "Servis    : $SERVICE"
+        log "Python    : $py"
+        log "Commit    : $(git rev-parse --short HEAD 2>/dev/null || echo '?')"
+        log "Origin    : $(git remote get-url origin 2>/dev/null || echo 'TIDAK ADA')"
+        if sudo -n true 2>/dev/null; then
+            log "Sudo      : ok (tanpa password)"
+        else
+            log "Sudo      : TIDAK bisa tanpa password - restart service akan gagal"
+        fi
+        if [ -f "$BOT_DIR/main.py" ]; then
+            log "main.py   : ada"
+        else
+            log "ERROR: main.py tidak ada di $BOT_DIR"
+            exit 1
+        fi
+        if [ -f "$BOT_DIR/requirements.txt" ]; then
+            log "requirements.txt : ada"
+        else
+            log "ERROR: requirements.txt tidak ada di $BOT_DIR"
+            exit 1
+        fi
+        if git remote get-url origin >/dev/null 2>&1; then
+            log "Remote origin : ada"
+        else
+            log "ERROR: repo ini tidak punya remote 'origin' - git fetch akan gagal"
+            exit 1
+        fi
+        log "Preflight OK"
         ;;
     *)
         echo "Mode tidak dikenal: $MODE (pilihan: deploy|health|rollback)" >&2

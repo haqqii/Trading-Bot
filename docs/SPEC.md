@@ -900,10 +900,30 @@ kode 127. Sekarang dibersihkan, dan `tests/test_ci_config.py` menjaga
 supaya perintah nyasar tidak masuk lagi.
 
 `deploy/ci-deploy.sh` (path yang dipakai GitHub Actions) diuji oleh
-`tests/test_ci_deploy_script.py`: deploy commit, health check, dan
-rollback otomatis. Test-nya mencari bash yang benar-benar bisa jalan -
-di Windows, `bash` di PATH sering berarti WSL yang tidak punya
-`/bin/bash`, jadi test-nya gagal bukan karena script-nya salah.
+`tests/test_ci_deploy_script.py`: deploy commit, health check, rollback
+otomatis, **deteksi path & service**, dan preflight. Test-nya mencari
+bash yang benar-benar bisa jalan - di Windows, `bash` di PATH sering berarti
+WSL yang tidak punya `/bin/bash`, jadi test-nya gagal bukan karena
+script-nya salah.
+
+**Path bot dan nama service dideteksi sendiri.** Konvensi di server
+berbeda-beda:
+
+| Sumber | Path | Service |
+|---|---|---|
+| `deploy.sh` (setup manual) | `/home/ubuntu/Trading-Bot` | `ochobot` |
+| `deploy/bot-saham.service` | `/home/ubuntu/bot-saham` | `bot-saham` |
+
+Kalau script deploy menebak, dia akan `cd` ke folder yang kosong atau
+restart service yang tidak ada. Sekarang `ci-deploy.sh` membaca unit
+systemd untuk mencari nama service dan `WorkingDirectory`/`ExecStart`-nya,
+dan menebak dari daftar kandidat kalau unit tidak punya. Env `BOT_DIR`/
+`SERVICE` tetap bisa dipakai untuk memaksa.
+
+**Preflight.** `bash deploy/ci-deploy.sh preflight` menampilkan path bot,
+nama service, interpreter, remote git, dan status sudo - tanpa mengubah
+apa pun. `deploy.yml` menjalankannya sebelum deploy, jadi masalah konfigurasi
+muncul sebagai pesan jelas, bukan sebagai kegagalan di tengah jalan.
 
 ## 5. Acceptance Criteria
 

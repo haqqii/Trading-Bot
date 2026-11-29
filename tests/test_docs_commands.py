@@ -36,6 +36,8 @@ BUKAN_COMMAND_BOT = {
     'search',      # endpoint /search CoinGecko
     'alert',       # "/alert*" = penjelas, bukan command
     'bin',         # "bin" dari "/binance"? - bukan command bot
+    'home',        # "/home/ubuntu/..." = path di server, bukan command
+    'opt',         # "/opt/..." = path di server, bukan command
 }
 
 
@@ -67,7 +69,7 @@ class TestDocsMatchRegisteredCommands:
         palsu = sorted(_documented_commands(path) - terdaftar)
         assert not palsu, (
             f"{doc} mendokumentasikan command yang tidak ada di bot: "
-            f"{palusa}. User akan dapat 'unknown command'.")
+            f"{palsu}. User akan dapat 'unknown command'.")
 
     def test_ada_command_yang_terdaftar_dan_didokumentasikan(self):
         """Command inti harus terdokumentasikan (kalau tidak, user tidak

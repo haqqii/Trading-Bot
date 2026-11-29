@@ -90,6 +90,21 @@ jobs:
           printf '%s\n' "$VM_HOST_KEY" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
+      # Cek dulu apa yang akan dipakai di VM, sebelum ada yang diubah.
+      # Path bot & nama service berbeda-beda antar server, jadi script
+      # mendeteksinya sendiri - preflight ini menampilkan hasilnya dan
+      # memberi tahu kalau ada yang tidak beres (mis. repo bukan clone
+      # git dengan remote 'origin').
+      - name: Cek Prasyarat di VM
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/id_ed25519 \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            "$VM_USER@$VM_HOST" "bash -s -- preflight" < deploy/ci-deploy.sh
+
       - name: Deploy
         env:
           VM_HOST: ${{ secrets.VM_HOST }}
