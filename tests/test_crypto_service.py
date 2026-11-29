@@ -1025,3 +1025,164 @@ class TestResolveSymbol:
 
         fresh = self._service(tmp_path, load=True)
         assert fresh._cg_id('TAKE-USD') == 'overtake'
+
+
+class TestCryptoAtrMatchesHarness:
+    """ATR live crypto harus sama dengan ATR yang dipakai harness backtest.
+
+    Regression: jalur Yahoo pakai rata-rata perubahan absolut High, bukan
+    true range. Hasilnya ATR live ~2x lebih kecil dari yang diukur
+    backtest (BTC: 0,44x, ETH: 0,48x, SOL: 0,56x), jadi level TP/SL bot
+    live lebih rapat dari strategi yang sebenarnya diuji - artinya angka
+    expectancy di SPEC tidak menggambarkan bot yang jalan.
+    """
+
+    @staticmethod
+    def _ohlc(n=200, start=100.0):
+        import numpy as np
+        import pandas as pd
+        rng = np.random.default_rng(42)
+        close = start + np.cumsum(rng.normal(0, 1.5, n))
+        return pd.DataFrame({
+            'Open': close - 0.2,
+            'High': close + 1.2,
+            'Low': close - 1.2,
+            'Close': close,
+            'Volume': rng.integers(1000, 9000, n).astype(float),
+        }, index=pd.date_range('2025-01-01', periods=n, freq='1D'))
+
+    def test_yahoo_atr_is_true_range(self, monkeypatch):
+        from services import crypto_service as cs
+        from utils.indicators import calculate_atr
+
+        frame = self._ohlc()
+
+        class FakeTicker:
+            def __init__(self, ticker):
+                pass
+
+            def history(self, interval=None, period=None, timeout=None):
+                return frame.copy()
+
+        monkeypatch.setattr(cs.yf, 'Ticker', FakeTicker)
+        monkeypatch.setattr(cs.crypto_yahoo_missing, 'is_missing',
+                            lambda *a, **k: False)
+        monkeypatch.setattr(cs._yahoo_limiter, 'wait_if_needed',
+                            lambda *a, **k: None)
+
+        service = cs.CryptoService()
+        result = service.get_crypto_data('BTC-USD', '1d', '1y',
+                                          retry=1, use_cache=False)
+        assert result is not None, "fixture harus menghasilkan data"
+
+        expected = calculate_atr(frame['High'], frame['Low'],
+                                 frame['Close'], 14).iloc[-1]
+        assert result['atr'] == pytest.approx(expected, rel=1e-9), (
+            "ATR live harus persis sama dengan calculate_atr yang dipakai "
+            f"harness (live={result['atr']}, harness={expected})")
+
+    def test_atr_is_not_just_high_diff(self, monkeypatch):
+        """Guard: ATR lama (rata-rata perubahan absolut High) harus BEDA."""
+        from services import crypto_service as cs
+
+        frame = self._ohlc()
+
+        class FakeTicker:
+            def __init__(self, ticker):
+                pass
+
+            def history(self, interval=None, period=None, timeout=None):
+                return frame.copy()
+
+        monkeypatch.setattr(cs.yf, 'Ticker', FakeTicker)
+        monkeypatch.setattr(cs.crypto_yahoo_missing, 'is_missing',
+                            lambda *a, **k: False)
+        monkeypatch.setattr(cs._yahoo_limiter, 'wait_if_needed',
+                            lambda *a, **k: None)
+
+        service = cs.CryptoService()
+        result = service.get_crypto_data('BTC-USD', '1d', '1y',
+                                          retry=1, use_cache=False)
+        lama = frame['High'].diff().abs().rolling(14).mean().iloc[-1]
+        assert result['atr'] != pytest.approx(lama, rel=1e-6), \
+            "ATR masih memakai rumus lama (rata-rata perubahan absolut High)"
+
+
+class TestScaleAtrToInterval:
+    """ATR payload CoinGecko adalah ATR per jam - harus diskalakan ke
+    timeframe yang dipakai, karena volatilitas naik dengan akar waktu."""
+
+    def test_one_hour_unchanged(self):
+        from services.crypto_service import scale_atr_to_interval
+        payload = {'atr': 10.0, 'price': 100.0}
+        out = scale_atr_to_interval(payload, '1h')
+        assert out['atr'] == pytest.approx(10.0)
+
+    def test_four_hour_doubles(self):
+        from services.crypto_service import scale_atr_to_interval
+        out = scale_atr_to_interval({'atr': 10.0}, '4h')
+        assert out['atr'] == pytest.approx(20.0)
+
+    def test_daily_scales_by_sqrt_24(self):
+        from services.crypto_service import scale_atr_to_interval
+        out = scale_atr_to_interval({'atr': 10.0}, '1d')
+        assert out['atr'] == pytest.approx(10.0 * (24 ** 0.5))
+
+    def test_sub_hourly_scales_down(self):
+        from services.crypto_service import scale_atr_to_interval
+        out = scale_atr_to_interval({'atr': 10.0}, '15m')
+        assert out['atr'] == pytest.approx(5.0)
+
+    def test_no_interval_leaves_payload_alone(self):
+        from services.crypto_service import scale_atr_to_interval
+        payload = {'atr': 10.0}
+        assert scale_atr_to_interval(payload, None)['atr'] == pytest.approx(10.0)
+
+    def test_broken_atr_leaves_payload_alone(self):
+        from services.crypto_service import scale_atr_to_interval
+        for bad in (0, None, 'abc', float('nan')):
+            out = scale_atr_to_interval({'atr': bad}, '4h')
+            assert out['atr'] == bad or (out['atr'] != out['atr']), \
+                f"ATR rusak ({bad!r}) tidak boleh diskalakan"
+
+    def test_source_payload_not_mutated(self):
+        from services.crypto_service import scale_atr_to_interval
+        payload = {'atr': 10.0}
+        scale_atr_to_interval(payload, '4h')
+        assert payload['atr'] == pytest.approx(10.0), \
+            "payload asli (yang di-cache) tidak boleh ikut berubah"
+
+
+class TestCoinGeckoAtrScaledOnUse:
+    """Payload CoinGecko yang dipakai buat hitung TP/SL harus ATR-nya
+    sudah_diskalakan ke timeframe yang diminta."""
+
+    def test_combined_scales_coingecko_atr(self):
+        from services.crypto_service import CryptoService
+
+        service = CryptoService()
+        service.get_crypto_data = lambda *a, **k: None
+        service.get_crypto_data_coingecko = lambda *a, **k: {
+            'price': 100.0, 'rsi': 55, 'atr': 10.0, 'name': 'X',
+        }
+
+        jam = service.get_crypto_data_combined('BTC-USD', '1h', '1mo')
+        assert jam['atr'] == pytest.approx(10.0)
+
+        empat_jam = service.get_crypto_data_combined('BTC-USD', '4h', '1mo')
+        assert empat_jam['atr'] == pytest.approx(20.0)
+
+    def test_yahoo_atr_is_not_rescaled(self):
+        """ATR Yahoo sudah dihitung pada timeframe yang diminta."""
+        from services.crypto_service import CryptoService
+
+        service = CryptoService()
+        service.get_crypto_data = lambda *a, **k: {
+            'price': 100.0, 'rsi': 55, 'atr': 10.0, 'name': 'X',
+        }
+        service.get_crypto_data_coingecko = lambda *a, **k: {
+            'price': 100.0, 'rsi': 55, 'atr': 10.0, 'name': 'X',
+        }
+        out = service.get_crypto_data_combined('BTC-USD', '4h', '1mo')
+        assert out['atr'] == pytest.approx(10.0), \
+            "ATR dari Yahoo tidak boleh diskalakan lagi"

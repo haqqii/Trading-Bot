@@ -19,7 +19,7 @@ from utils.log_filters import install_provider_filters, no_data_reported
 from services import crypto_yahoo_missing
 from utils.indicators import (
     calculate_rsi, calculate_macd, calculate_bollinger_bands,
-    calculate_htf_trend,
+    calculate_htf_trend, calculate_atr,
     calculate_volume_metrics, calculate_vwap, calculate_stochastic,
     calculate_adx, calculate_ichimoku, calculate_fibonacci_retracement,
     calculate_sr_levels
@@ -178,6 +178,36 @@ _INTERVAL_HOURS = {
 }
 
 
+def scale_atr_to_interval(payload: dict, interval: str | None) -> dict:
+    """Sesuaikan ATR payload CoinGecko ke timeframe yang diminta.
+
+    Sparkline CoinGecko selalu per jam (7 hari), jadi ATR di dalamnya adalah
+    ATR per jam. Timeframe lain perlu diskalakan: volatilitas naik dengan
+    akar waktu (asumsi random walk), jadi ATR 4 jam ~ ATR 1 jam x 2 dan ATR
+    harian ~ ATR 1 jam x akar(24).
+
+    Payload dari jalur Yahoo TIDAK lewat sini - ATR-nya sudah dihitung pada
+    timeframe yang diminta, jadi diskalakan lagi akan jadi keliru.
+    """
+    if not payload or not interval:
+        return payload
+    hours = _INTERVAL_HOURS.get(interval, 1)
+    if hours == 1:
+        return payload
+    raw_atr = payload.get('atr')
+    if raw_atr is None:
+        return payload
+    try:
+        atr = float(raw_atr)
+    except (TypeError, ValueError):
+        return payload
+    if not atr or atr <= 0 or atr != atr:
+        return payload
+    scaled = dict(payload)
+    scaled['atr'] = atr * (hours ** 0.5)
+    return scaled
+
+
 def compute_range_pct(high: float, low: float, price: float,
                       window_hours: float) -> float | None:
     """Rentang harga dalam persen, dinormalisasi ke window 24 jam.
@@ -296,9 +326,13 @@ def build_crypto_payload(ticker: str, name: str, price, change_24h, volume,
         rsi = 50 + (change_24h * 2) if change_24h else 50
         rsi = max(1, min(99, rsi))
 
-    tr1 = prices.diff().abs()
-    tr_all = pd.concat([tr1, tr1, tr1], axis=1).max(axis=1)
-    atr_val = tr_all.rolling(14).mean().iloc[-1] if len(tr_all) >= 14 else tr_all.mean()
+    # True range butuh high/low; sparkline CoinGecko cuma punya harga close
+    # per jam. Proksi close-to-close (|C - C_prev|) adalah pendekatan yang
+    # lazim dipakai kalau high/low tidak tersedia - hasilnya ATR PER JAM.
+    # ATR per jam ini diskalakan ke timeframe yang diminta di
+    # scale_atr_to_interval() sebelum dipakai.
+    tr = prices.diff().abs()
+    atr_val = tr.rolling(14).mean().iloc[-1] if len(tr) >= 14 else tr.mean()
     if not atr_val or atr_val <= 0 or atr_val < (price * 0.001):
         atr_val = price * 0.025
 
@@ -855,7 +889,7 @@ class CryptoService:
         """
         coin_id = self.coingecko_ids.get(ticker)
         if coin_id:
-            return coin_id
+            return str(coin_id)
         entry = self.resolved.get(ticker)
         if entry:
             return entry.get('id')
@@ -1196,8 +1230,15 @@ class CryptoService:
                         continue
                     return None
 
-                atr_val = df['High'].diff().abs().rolling(14).mean().iloc[-1]
-                if atr_val is None or atr_val <= 0:
+                # ATR harus dihitung dengan rumus TRUE RANGE yang sama
+                # seperti yang dipakai harness backtest
+                # (utils/backtest.py -> calculate_atr). Dulu di sini dipakai
+                # rata-rata perubahan absolut High, yang BUKAN true range -
+                # hasilnya ATR live ~2x lebih kecil dari yang diukur
+                # backtest, jadi level TP/SL bot live lebih rapat dari
+                # strategi yang sebenarnya diuji.
+                atr_val = calculate_atr(df['High'], df['Low'], df['Close'], 14).iloc[-1]
+                if atr_val is None or atr_val <= 0 or atr_val != atr_val:
                     atr_val = price * 0.025
 
                 # Rentang harga 24 jam (persen). Metrik ini dipakai untuk
@@ -1294,6 +1335,10 @@ class CryptoService:
         # Fallback to CoinGecko if Yahoo fails
         data = self.get_crypto_data_coingecko(ticker, priority=priority)
         if data:
+            # ATR payload CoinGecko adalah ATR per jam - skalakan ke
+            # timeframe yang diminta sebelum dipakai buat hitung TP/SL.
+            data = scale_atr_to_interval(data, interval)
+        if data:
             rsi = data.get('rsi')
             if isinstance(rsi, (int, float)) and not math.isnan(rsi) and rsi > 0:
                 return data
@@ -1307,6 +1352,10 @@ class CryptoService:
         priority=True: jalur yang butuh cepat (job cek TP/SL, command user) -
         boleh memakai kuota CoinGecko yang dicadangkan, jadi tidak menunggu
         hampir semenit di belakang request scan/prefetch.
+
+        CATATAN: ATR di payload ini adalah ATR PER JAM (sparkline CoinGecko
+        per jam). Kalau ATR-nya dipakai untuk hitung TP/SL, skalakan dulu ke
+        timeframe yang dipakai - lihat scale_atr_to_interval().
         """
         cache_key = f"cg_{ticker}"
         if use_cache:
@@ -1420,6 +1469,10 @@ class CryptoService:
         priority=True: jalur yang butuh cepat (job cek TP/SL) - boleh memakai
         kuota CoinGecko yang dicadangkan, jadi tidak menunggu hampir
         semenit di belakang request scan/prefetch.
+
+        CATATAN: ATR di payload ini adalah ATR PER JAM (sparkline CoinGecko
+        per jam). Kalau ATR-nya dipakai untuk hitung TP/SL, skalakan dulu ke
+        timeframe yang dipakai - lihat scale_atr_to_interval().
 
         Returns:
             dict ticker -> payload (hanya ticker yang datanya valid).
@@ -1553,6 +1606,11 @@ class CryptoService:
         sedang penuh dan menunggu slot akan terlalu lama - harga di
         cache sudah dari 5 menit terakhir, dan harga basi hanya bisa
         membuat TP/SL kelewat (bukan memicu TP/SL palsu).
+
+        CATATAN: ATR di payload ini adalah ATR PER JAM. Jalur ini hanya
+        dipakai untuk mengambil harga (cek TP/SL), jadi ATR-nya tidak
+        dipakai - kalau nanti dipakai, skalakan dulu ke timeframe yang
+        diminta (lihat scale_atr_to_interval).
         """
         out: dict[str, dict] = {}
         for ticker in tickers:
