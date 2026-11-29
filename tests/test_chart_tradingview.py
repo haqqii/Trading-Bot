@@ -274,14 +274,15 @@ class TestHeaderFormat:
         assert "THEME['ma_long']" in src
 
     def test_watermark_ada(self):
-        """Tag bot harus ada, di pojok kanan atas panel harga."""
+        """Tag bot harus ada, sejajar baris O H L C di ujung kanan header."""
         import services.chart_service as cs
         src = open(cs.__file__, encoding='utf-8').read()
         assert '@SignalOchobot' in src
-        # Pojok kanan atas: ha='right', va='top', koordinat dekat 1.0
+        # Sejajar baris O H L C: koordinat y yang sama (0.60), kanan, sejajar,
+        # dan lebih besar dari teks header (11 -> 15).
+        assert '0.60' in src
         assert "ha='right'" in src
-        assert "va='top'" in src
-        assert '0.995, 1.005' in src
+        assert 'fontsize=15' in src
 
     def test_badge_indicative_data_ada(self):
         """Badge 'Indicative data' - data kita bukan real-time, jadi

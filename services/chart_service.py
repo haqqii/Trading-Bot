@@ -528,6 +528,12 @@ class ChartService:
             (f" ({pct:+.2f}%)", '', up_color),
         ], 0.60)
 
+        # Tag bot di ujung kanan baris O H L C - sejajar dengan baris
+        # paling menonjol di header, dan lebih besar dari teksnya.
+        ax.text(1.0, 0.60, '@SignalOchobot', fontsize=15,
+                color=THEME['watermark'], va='center', ha='right',
+                transform=ax.transAxes)
+
         # Baris Bollinger Band: basis dulu (warna MA), lalu atas dan bawah
         # (warna band) - urutan TradingView.
         cls._header_row(ax, [
@@ -1028,13 +1034,6 @@ class ChartService:
                                  linewidth=0)
 
             self._style_axis(ax_price, right_axis=False)
-
-            # Tag bot di pojok kanan atas panel harga. Agak naik dari tepi
-            # panel supaya tidak menabrak candle di baris paling atas.
-            ax_price.text(0.995, 1.005, '@SignalOchobot',
-                          transform=ax_price.transAxes,
-                          fontsize=15, color=THEME['watermark'], ha='right',
-                          va='top', zorder=1)
 
             if vp:
                 self._draw_volume_profile(ax_price, vp, n)

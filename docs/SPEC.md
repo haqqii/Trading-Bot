@@ -718,8 +718,8 @@ Detail yang ditiru:
   (`25, 06:00, 12:00, 18:00, 26, ...`).
 - **Grid** TradingView: garis horizontal tipis, garis vertikal
   putus-putus.
-- **Tag `@SignalOchobot`** di pojok kanan atas panel harga, sedikit
-  di atas tepi panel (bukan di tengah, supaya tidak menutupi candle).
+- **Tag `@SignalOchobot`** di ujung kanan baris **O H L C** di header,
+  sedikit lebih besar dari teks header (15 pt vs 11 pt).
 - **History ekstra dimuat di belakang**. RSI(14), MACD(26+9), BB(20) dan
   MA50 butuh bar-bar sebelumnya - kalau indikatornya dihitung dari data
   yang sudah dipotong, garisnya mulai dari tengah chart dan tepi kiri
